@@ -1,0 +1,8 @@
+{
+  "name": "Jarvis Security Audit & Folder Access",
+  "description": "Local PC security audit console, strict folder-level access policy builder, and live confinement simulator for Jarvis.",
+  "requestFramePermissions": [],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}
