@@ -9,6 +9,7 @@ import { createWebFetchTool, createWebSearchTool, runSideWebSearch, runSideWebSe
 import { z } from 'zod';
 import { parseSipsSize, readProblem, rematch, sameBounds, shotFits, shotMap, shotProblem, shotUnits, snapRect, toScreen } from './pointing.mjs';
 import { ASK, BLOCK, checkDrawAction, checkFetch, checkOpen, checkRead, checkWrite, classifyCommand, isRiskyClick, isYes, riskyKind } from './safety.mjs';
+import { protectedSubdirsUnder } from './folderaccess.mjs';
 import { CARDS, DrawArgs, LIMITS, checkDraw, createLists, createParts, createPhotos, describeParts, faviconFor, pickTextMatch, quizNote, resolveTargets, wholeLines } from './draw.mjs';
 import { plain } from './intro.mjs';
 import { linuxSession, seesPointer } from './platform.mjs';
@@ -255,12 +256,14 @@ export function oneYesNoAtATime(ask) {
   };
 }
 
-export function createTools({ allowActions, ui, ask, openUrl, onCommitments, focus = null, firedReminders = () => [], showList, fmtWhen, commitmentsText, userName, onPlan = () => {}, speak = () => false, onHandoff = () => {}, watchClicks = () => {}, onInkGone = () => {}, askShell = async () => ({ ok: false, error: 'Jarvis isn\'t running.' }), workdir = HOME, fileDir = () => '', readOnly = () => [], own = null, sideSearch = async () => null, pointScale = () => 'pixels', skipAllow = () => false, rememberAllow = true, jobs = null, skills = null }) {
+export function createTools({ allowActions, ui, ask, openUrl, onCommitments, focus = null, firedReminders = () => [], showList, fmtWhen, commitmentsText, userName, onPlan = () => {}, speak = () => false, onHandoff = () => {}, watchClicks = () => {}, onInkGone = () => {}, askShell = async () => ({ ok: false, error: 'Jarvis isn\'t running.' }), workdir = HOME, fileDir = () => '', readOnly = () => [], folderAccess = () => null, secondBrain = () => null, own = null, sideSearch = async () => null, pointScale = () => 'pixels', skipAllow = () => false, rememberAllow = true, jobs = null, skills = null }) {
   // Relative paths (and run_command) start in workdir: ~/Jarvis for the chat, its own folder for an agent.
   // fileDir: where the file tools' relative paths and run_command start instead, when set (the chat's second brain,
   // secondbrain.mjs), so `grep x _context/…` finds the same notes read_file does. Its read-only folders still hold.
   // readOnly: folders write_file and run_command never change (the second brain's _raw, safety.mjs).
+  // folderAccess: strict allowlist/deny policy (folderaccess.mjs).
   const at = (p) => resolveAt(p, fileDir() || workdir);
+  const faOpts = () => ({ folderAccess: folderAccess?.() ?? null, secondBrain: secondBrain?.() ?? null, own });
   const where = workdir === HOME ? "the user's home folder" : `its working folder (${workdir})`;
   let axNudged = 0;
   let lastShot = null; // how the latest screenshot's pixels map to screen points (see pointing.mjs)
@@ -972,26 +975,42 @@ A drawing stays until the user clears it or the window changes; your next drawin
       },
     },
     {
-      name: 'read_file', description: 'Read a text file. Paths may start with ~. Files with passwords or keys (.ssh, .env, auth.json, keychains) are off limits.',
+      name: 'read_file', description: 'Read a text file. Paths may start with ~. Files with passwords or keys (.ssh, .env, auth.json, keychains) and folders outside approved access rules are off limits.',
       parameters: z.object({ path: z.string() }),
-      execute: async ({ path: p }) => clip(await fs.readFile(allowed(checkRead(at(p), HOME)), 'utf8'), 60_000),
+      execute: async ({ path: p }) => clip(await fs.readFile(allowed(checkRead(at(p), HOME, faOpts())), 'utf8'), 60_000),
     },
     {
       name: 'list_files', description: 'List the files and folders in a directory.',
       parameters: z.object({ dir: z.string() }),
       execute: async ({ dir }) => {
-        const ents = await fs.readdir(allowed(checkRead(at(dir), HOME)), { withFileTypes: true });
-        return ents.slice(0, 300).map((e) => (e.isDirectory() ? e.name + '/' : e.name)).join('\n') + (ents.length > 300 ? `\n…and ${ents.length - 300} more` : '');
+        const opts = faOpts();
+        const d = allowed(checkRead(at(dir), HOME, opts));
+        const ents = await fs.readdir(d, { withFileTypes: true });
+        // Hide explicitly denied children when strict folder access is active.
+        const visible = opts.folderAccess?.enabled
+          ? ents.filter((e) => checkRead(path.join(d, e.name), HOME, opts).level !== BLOCK)
+          : ents;
+        return visible.slice(0, 300).map((e) => (e.isDirectory() ? e.name + '/' : e.name)).join('\n') + (visible.length > 300 ? `\n…and ${visible.length - 300} more` : '');
       },
     },
     {
       name: 'search_files', description: `Search file contents under a specific folder for a text pattern (regex). Not your whole home folder: that trips macOS privacy prompts. To find files by name anywhere, use run_command with ${process.platform === 'darwin' ? 'mdfind' : LINUX ? 'find or locate' : 'dir /s'}.`,
       parameters: z.object({ pattern: z.string(), dir: z.string() }),
       execute: async ({ pattern, dir }) => {
-        const d = allowed(checkRead(at(dir), HOME, { recursive: true }));
+        const opts = faOpts();
+        const d = allowed(checkRead(at(dir), HOME, { recursive: true, ...opts }));
+        const denied = opts.folderAccess?.enabled ? protectedSubdirsUnder(d, HOME, 'read', opts.folderAccess, opts) : [];
+        const rgExcludes = denied.flatMap((r) => {
+          const relSub = path.relative(d, r.path).replace(/\\/g, '/');
+          return relSub && !relSub.startsWith('..') ? ['--glob', `!${relSub}`, '--glob', `!${relSub}/**`] : [];
+        });
+        const grepExcludes = denied.flatMap((r) => {
+          const relSub = path.relative(d, r.path).replace(/\\/g, '/');
+          return relSub && !relSub.startsWith('..') ? ['--exclude-dir', path.basename(r.path)] : [];
+        });
         // -e and -- keep a pattern like "--pre=cmd" from being read as an option (rg --pre runs programs).
-        let r = await run('rg', ['-n', '--max-count', '5', '--max-columns', '200', '-e', pattern, '--', d]);
-        if (r.err?.code === 'ENOENT') r = await run('grep', ['-rnI', '-m', '5', '-E', '-e', pattern, '--', d]);
+        let r = await run('rg', ['-n', '--max-count', '5', '--max-columns', '200', ...rgExcludes, '-e', pattern, '--', d]);
+        if (r.err?.code === 'ENOENT') r = await run('grep', ['-rnI', '-m', '5', '-E', ...grepExcludes, '-e', pattern, '--', d]);
         return clip(r.stdout || 'No matches.', 12_000);
       },
     },
@@ -1002,7 +1021,7 @@ A drawing stays until the user clears it or the window changes; your next drawin
         if (!allowActions()) throw new Error(actionsOff);
         p = at(p);
         const exists = await fs.stat(expand(p)).then(() => true, () => false);
-        const v = checkWrite(p, HOME, { exists, own, readOnly: readOnly() });
+        const v = checkWrite(p, HOME, { exists, own, readOnly: readOnly(), ...faOpts() });
         const f = allowed(v);
         if (v.level === ASK && !(await confirm(v.reason, ctx))) throw new Error(`${userName} said no, so I didn't write ${p}.`);
         await fs.mkdir(path.dirname(f), { recursive: true });
@@ -1015,8 +1034,12 @@ A drawing stays until the user clears it or the window changes; your next drawin
       parameters: z.object({ command: z.string() }), executionMode: 'sequential', timeoutMs: 190_000, // up to 2 min to answer, then the 60 s run
       execute: async ({ command }, ctx) => {
         if (!allowActions()) throw new Error(actionsOff);
-        const cwd = fileDir() || workdir;
-        const v = classifyCommand(command, HOME, { exists: existsSync, cwd, own, readOnly: readOnly() });
+        const opts = faOpts();
+        const ruleCwd = opts.folderAccess?.enabled
+          ? (opts.folderAccess.rules?.find((r) => r.access === 'write')?.path || opts.folderAccess.rules?.find((r) => r.access === 'read')?.path)
+          : null;
+        const cwd = fileDir() || (ruleCwd ? expand(ruleCwd) : workdir);
+        const v = classifyCommand(command, HOME, { exists: existsSync, cwd, own, readOnly: readOnly(), ...opts });
         if (v.level === BLOCK) throw new Error(`Blocked for safety: ${v.reason} Don't try to get around this; tell ${userName} what you wanted to do instead.`);
         if (v.level === ASK && !(await confirm(`Run \`${command.length > 70 ? command.slice(0, 67) + '…' : command}\`?${v.reason ? ' ' + v.reason : ''}`, ctx))) {
           throw new Error(`${userName} said no, so the command didn't run.`);
@@ -1043,7 +1066,7 @@ A drawing stays until the user clears it or the window changes; your next drawin
         // "Unable to find application named example.com" and cost a retry. App bundles ("Notes.app") stay apps.
         if (/^(?:[a-z0-9-]+\.)+[a-z]{2,}(?::\d+)?(?:[/?#]\S*)?$/i.test(t) && !/\.app$/i.test(t)) t = `https://${t}`;
         const isFile = /^[~/.]/.test(t) && await fs.stat(expand(t)).then((s) => s.isFile() && (s.mode & 0o111) !== 0, () => false);
-        allowed(checkOpen(t, HOME, { executable: isFile }));
+        allowed(checkOpen(t, HOME, { executable: isFile, ...faOpts() }));
         agentChangesScreen();
         lastRead = null; // an app or page comes to the front: act_in_app's "front" isn't the window read before any more
         // mailto: has no //, but it's a link too (it used to be taken for an app name and fail).

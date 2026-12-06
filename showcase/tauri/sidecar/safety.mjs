@@ -3,6 +3,7 @@
 import dns from 'node:dns/promises';
 import fs from 'node:fs';
 import nodePath from 'node:path';
+import { evaluateFolderAccess, normalizeFolderPolicy, protectedSubdirsUnder } from './folderaccess.mjs';
 // Rules work on forward-slash paths everywhere, so a Windows path (C:\Users\ken\.ssh) meets the same checks.
 const path = nodePath.posix;
 const slash = (p) => String(p ?? '').replace(/\\/g, '/');
@@ -13,9 +14,9 @@ const verdict = (level, reason = '') => ({ level, reason });
 
 // Secrets: keys, tokens, passwords, browser cookies and the keychain. Never read, never sent anywhere.
 const SECRET = [
-  /(^|\/)\.ssh(\/|$)/, /(^|\/)\.gnupg(\/|$)/, /(^|\/)\.aws(\/|$)/, /(^|\/)\.azure(\/|$)/, /(^|\/)\.kube\/config$/,
+  /(^|\/)\.ssh(\/|$)/, /(^|\/)\.gnupg(\/|$)/, /(^|\/)\.aws(\/|$)/, /(^|\/)\.azure(\/|$)/, /(^|\/)\.kube(\/|$)/,
   /(^|\/)\.docker\/config\.json$/, /(^|\/)\.netrc$/, /(^|\/)\.npmrc$/, /(^|\/)\.pypirc$/, /(^|\/)\.git-credentials$/,
-  /(^|\/)\.config\/gh(\/|$)/, /(^|\/)\.config\/gcloud(\/|$)/, /(^|\/)\.gg\/auth\.json$/, /(^|\/)Jarvis\/Data\/secrets\.json$/i, /(^|\/)\.tauri(\/|$)/,
+  /(^|\/)\.config\/gh(\/|$)/, /(^|\/)\.config\/gcloud(\/|$)/, /(^|\/)\.gg\/auth\.json$/, /(^|\/)Jarvis\/Data\/(secrets|test-secrets|settings|mcp)\.json$/i, /(^|\/)\.tauri(\/|$)/,
   /(^|\/)Library\/Keychains(\/|$)/, /(^|\/)Library\/Cookies(\/|$)/, /\/(Cookies|Login Data|Web Data)(-journal)?$/,
   /(^|\/)\.env(\.[\w-]+)?$/, /\.(pem|p12|pfx|key|keystore|jks)$/i, /(^|\/)id_(rsa|ed25519|ecdsa|dsa)(\.pub)?$/,
   /(^|\/)\.(bash|zsh|fish)_history$/, /(^|\/)\.zsh_sessions(\/|$)/,
@@ -102,13 +103,17 @@ export function redactArgs(name, args = {}) {
 export const toolLog = ({ turn, id, name, args }) => ({ turn, id, name, args: redactArgs(name, args ?? {}) });
 
 /** read_file / list_files / search_files. Returns { level, reason, path }. */
-export function checkRead(p, home, { recursive = false } = {}) {
+export function checkRead(p, home, { recursive = false, folderAccess = null, secondBrain = null, own = null } = {}) {
   home = slash(home);
   const abs = norm(p, home), all = bothOf(abs), hit = (list) => all.some((a) => list.some((re) => re.test(rel(a, home)) || re.test(a)));
   if (hit(SECRET)) return { ...verdict(BLOCK, `${p} holds passwords or keys, so I never read it.`), path: abs };
   if (hit(PRIVATE)) return { ...verdict(BLOCK, `${p} is another app's private data. Reading it sets off macOS privacy prompts.`), path: abs };
   if (recursive && (abs === home || abs === '/' || /^[a-z]:$/i.test(abs) || abs === path.join(home, 'Library') || abs === path.join(home, 'AppData') || /^(\/Users|\/Volumes|\/home|[a-z]:\/Users)$/i.test(abs))) {
     return { ...verdict(BLOCK, `Searching all of ${p} reaches into other apps' data and sets off macOS privacy prompts. Pick a specific folder, or use Spotlight (mdfind) to find files by name.`), path: abs };
+  }
+  if (folderAccess?.enabled) {
+    const fa = evaluateFolderAccess(abs, home, 'read', folderAccess, { secondBrain, own });
+    if (!fa.allowed) return { ...verdict(BLOCK, fa.reason), path: abs };
   }
   return { ...verdict(SAFE), path: abs };
 }
@@ -129,12 +134,16 @@ export function inReadOnly(p, home, readOnly = []) {
 /** write_file. Existing files need a yes; secrets, startup files and system folders never. `own`: a folder that is
  *  the writer's own (an agent's folder), where overwriting needs no yes; only where the path really leads counts.
  *  `readOnly`: folders nothing may be written in (see inReadOnly). */
-export function checkWrite(p, home, { exists = false, own = null, readOnly = [] } = {}) {
+export function checkWrite(p, home, { exists = false, own = null, readOnly = [], folderAccess = null, secondBrain = null } = {}) {
   home = slash(home);
   const abs = norm(p, home), r = rel(abs, home), all = bothOf(abs);
   if (inReadOnly(abs, home, readOnly)) return { ...verdict(BLOCK, READ_ONLY_REASON), path: abs };
   if (all.some((a) => [...SECRET, ...NO_WRITE].some((re) => re.test(rel(a, home)) || re.test(a)))) {
     return { ...verdict(BLOCK, `${p} is a protected file (keys, settings, startup scripts or an app), so I won't write to it.`), path: abs };
+  }
+  if (folderAccess?.enabled) {
+    const fa = evaluateFolderAccess(abs, home, 'write', folderAccess, { secondBrain, own });
+    if (!fa.allowed) return { ...verdict(BLOCK, fa.reason), path: abs };
   }
   const realHome = realOf(home), inside = (a) => [home, realHome].some((h) => a.startsWith(h + '/')) || /^\/(private\/)?tmp\//.test(a);
   if (!all.every(inside)) {
@@ -303,6 +312,92 @@ function checkSimple(text, pipeIn, home, cwd = home, opts = {}) {
     // Nor a whole tree that holds one: commands start in the second brain, the folder above _raw.
     if (!looksOnly(name, args, joined, prog) && treeTargets(name, args, pathArgs, joined, cwd, home).some((t) => ro.some((d) => inReadOnly(d, home, [t])))) return verdict(BLOCK, READ_ONLY_REASON);
   }
+  // Shell-level folder access confinement when strict folder access + confineShell are active.
+  const faPol = opts.folderPolicy;
+  if (faPol?.enabled && faPol.confineShell) {
+    const isReadOnlyCmd = looksOnly(name, args, joined, prog);
+    const expandEnv = (a) => a.replace(/^\$\{?HOME\}?(?=\/|$)/, '~');
+    const looksPathArg = (a) => {
+      if (!a || /^[a-z][a-z0-9+.-]*:\/\//i.test(a)) return false;
+      if (a.startsWith('-') && !a.includes('=')) return false;
+      const t = a.includes('=') ? a.split('=').slice(1).join('=') : a;
+      if (!t || t === '/dev/null') return false;
+      return /[/~.]|\$\{?HOME\}?/.test(t) || /^[a-z]:[\\/]/i.test(t) || /[*?[]/.test(t);
+    };
+    const checkArgAccess = (rawArg, op) => {
+      const t0 = rawArg.includes('=') && rawArg.startsWith('-') ? rawArg.split('=').slice(1).join('=') : rawArg;
+      const t = expandEnv(t0);
+      if (t === '/dev/null' || /^[a-z][a-z0-9+.-]*:\/\//i.test(t)) return null;
+      if (/\$[{(A-Za-z_]/.test(t)) {
+        return verdict(BLOCK, `Dynamic path variable "${rawArg}" is blocked under strict folder confinement.`);
+      }
+      if (/[*?[]/.test(t)) {
+        const hits = globHits(t, home, cwd);
+        if (hits === null) return verdict(BLOCK, `Wildcard "${rawArg}" cannot be resolved safely under strict folder confinement.`);
+        for (const h of hits) {
+          const ev = evaluateFolderAccess(h, home, op, faPol);
+          if (!ev.allowed) return verdict(BLOCK, ev.reason);
+        }
+        return null;
+      }
+      const ev = evaluateFolderAccess(t, home, op, faPol);
+      if (!ev.allowed) return verdict(BLOCK, ev.reason);
+      return null;
+    };
+
+    if (name === 'cd') {
+      const target = args[0];
+      const dest = !target || target === '~' ? home : target === '-' ? null : /^\$\{?HOME\}?/.test(target) ? norm(expandEnv(target), home) : /[$`*?]/.test(target) ? null : norm(at(target), home);
+      if (!dest) return verdict(BLOCK, 'Changing to an unknown or dynamic folder is blocked under strict folder confinement.');
+      const ev = evaluateFolderAccess(dest, home, 'read', faPol);
+      if (!ev.allowed) return verdict(BLOCK, ev.reason);
+    } else {
+      const plain = pathArgs.filter((a) => !a.startsWith('-'));
+      const copyLike = ['cp', 'ditto', 'rsync', 'ln', 'install'].includes(name);
+      if (isReadOnlyCmd) {
+        const recursiveRead = ['find', 'fd', 'rg', 'ag', 'tree', 'du'].includes(name) || (['grep', 'egrep', 'ls'].includes(name) && /(^|\s)-[a-zA-Z]*[rR]/.test(joined));
+        for (const a of pathArgs) {
+          if (!looksPathArg(a)) continue;
+          const b = checkArgAccess(a, 'read');
+          if (b) return b;
+          if (recursiveRead && !a.startsWith('-')) {
+            const t = expandEnv(a);
+            if (!/[*?[$]/.test(t)) {
+              const denied = protectedSubdirsUnder(t, home, 'read', faPol);
+              if (denied.length) return verdict(BLOCK, `Recursive ${name} over ${t} would traverse denied folder ${denied[0].path}.`);
+            }
+          }
+        }
+        if (recursiveRead && !plain.some(looksPathArg)) {
+          const denied = protectedSubdirsUnder(cwd, home, 'read', faPol);
+          if (denied.length) return verdict(BLOCK, `Recursive ${name} in ${cwd} would traverse denied folder ${denied[0].path}.`);
+        }
+      } else if (copyLike) {
+        const srcs = plain.slice(0, -1), dst = plain.slice(-1);
+        for (const s of srcs) { const b = checkArgAccess(s, 'read'); if (b) return b; }
+        for (const d of dst) { const b = checkArgAccess(d, 'write'); if (b) return b; }
+        if (!dst.length) {
+          const ev = evaluateFolderAccess(cwd, home, 'write', faPol);
+          if (!ev.allowed) return verdict(BLOCK, ev.reason);
+        }
+      } else {
+        // Mutating or unknown command: every path argument must allow write, and cwd must allow write when acting locally.
+        for (const a of pathArgs) {
+          if (!looksPathArg(a)) continue;
+          const b = checkArgAccess(a, 'write');
+          if (b) return b;
+        }
+        const evCwd = evaluateFolderAccess(cwd, home, 'write', faPol);
+        if (!evCwd.allowed) return verdict(BLOCK, evCwd.reason);
+        for (const t of treeTargets(name, args, pathArgs, joined, cwd, home)) {
+          const evT = evaluateFolderAccess(t, home, 'write', faPol);
+          if (!evT.allowed) return verdict(BLOCK, evT.reason);
+          const prot = protectedSubdirsUnder(t, home, 'write', faPol);
+          if (prot.length) return verdict(BLOCK, `${name} over ${t} would reach protected folder ${prot[0].path} (${prot[0].access}).`);
+        }
+      }
+    }
+  }
   if (name === 'diskutil' && /\b(erase\w*|partition\w*|zero\w*|secureErase|reformat|apfs\s+(delete|erase)\w*|unmount\w*|eject)\b/i.test(joined)) return verdict(BLOCK, '`diskutil` would erase or change a disk.');
   if (name === 'dd' && /\bof=/.test(joined)) return verdict(BLOCK, '`dd` writing to a file or disk can wipe it.');
   if (name === 'security' && /\b(find-(generic|internet)-password|dump-keychain|export|delete-keychain|unlock-keychain|set-keychain|add-trusted-cert|authorizationdb)\b/.test(joined)) return verdict(BLOCK, '`security` would read or change your saved passwords and certificates.');
@@ -319,11 +414,14 @@ function checkSimple(text, pipeIn, home, cwd = home, opts = {}) {
   }
   if (pipeIn && SHELLS.has(name)) return verdict(BLOCK, `piping into \`${name}\` runs code that hasn't been checked (like a downloaded script).`);
   if (SHELLS.has(name) && /(^|\s)-(c|e)\b/.test(joined) && !READ_ONLY_SUB[name]?.test(joined)) {
+    if (faPol?.enabled && faPol.confineShell && !['sh', 'bash', 'zsh', 'dash'].includes(name)) {
+      return verdict(BLOCK, `Inline ${name} execution is blocked under strict folder confinement.`);
+    }
     const inner = joined.replace(/^.*?-(c|e)\s+/, '');
-    const v = classifyCommand(inner, home, { cwd, own: opts.own, readOnly: opts.readOnly });
+    const v = classifyCommand(inner, home, { cwd, own: opts.own, readOnly: opts.readOnly, folderAccess: opts.folderPolicy });
     return v.level === SAFE ? verdict(ASK) : v;
   }
-  if (['eval', 'source', '.'].includes(name)) return verdict(ASK);
+  if (['eval', 'source', '.'].includes(name)) return faPol?.enabled && faPol.confineShell ? verdict(BLOCK, `\`${name}\` is blocked under strict folder confinement.`) : verdict(ASK);
   if ((name === 'killall' || name === 'pkill') && /\b(WindowServer|loginwindow|launchd|kernel_task|Finder|Dock|SystemUIServer|coreaudiod)\b/i.test(joined)) return verdict(BLOCK, `stopping ${joined} would break the Mac until a restart.`);
   if (name === 'kill' && /(^|\s)(-\d+\s+)?(1|-1)$/.test(joined)) return verdict(BLOCK, '`kill` on every process would crash the Mac.');
   if (name === 'rm' || name === 'rmdir' || name === 'unlink' || name === 'trash') {
@@ -347,9 +445,9 @@ function checkSimple(text, pipeIn, home, cwd = home, opts = {}) {
   if (['find', 'fd', 'grep', 'egrep', 'rg', 'ag', 'du', 'tree', 'ls'].includes(name)) {
     const recursive = name === 'find' || name === 'fd' || name === 'rg' || name === 'ag' || name === 'tree' || name === 'du' || /(^|\s)-[a-zA-Z]*[rR]/.test(joined);
     for (const a of pathArgs.filter((x) => !x.startsWith('-'))) {
-      if (/^\$(HOME|\{HOME\})/.test(a)) { const v = checkRead(a.replace(/^\$\{?HOME\}?/, '~'), home, { recursive }); if (v.level !== SAFE) return verdict(v.level, v.reason); continue; }
+      if (/^\$(HOME|\{HOME\})/.test(a)) { const v = checkRead(a.replace(/^\$\{?HOME\}?/, '~'), home, { recursive, folderAccess: faPol }); if (v.level !== SAFE) return verdict(v.level, v.reason); continue; }
       if (!/^[~/.]/.test(a)) continue;
-      const v = checkRead(a, home, { recursive });
+      const v = checkRead(a, home, { recursive, folderAccess: faPol });
       if (v.level !== SAFE) return verdict(v.level, v.reason);
     }
     if (name === 'find' && /\s-(delete|exec|execdir|ok|okdir|fprint\w*)\b/.test(' ' + joined)) return verdict(ASK, '`find` here also changes or runs things.');
@@ -371,8 +469,8 @@ function checkSimple(text, pipeIn, home, cwd = home, opts = {}) {
   // Making folders is like write_file making a new file: fine where writing is, a yes elsewhere, never where it's blocked.
   if (name === 'mkdir') {
     for (const a of pathArgs.filter((x) => !x.startsWith('-'))) {
-      const w = checkWrite(a, home, { own: opts.own, readOnly: opts.readOnly });
-      if (w.level === BLOCK) return w.path.startsWith(slash(home) + '/') || /^\/(private\/)?tmp\//.test(w.path) ? verdict(BLOCK, w.reason) : verdict(ASK, w.reason);
+      const w = checkWrite(a, home, { own: opts.own, readOnly: opts.readOnly, folderAccess: faPol });
+      if (w.level === BLOCK) return faPol?.enabled || w.path.startsWith(slash(home) + '/') || /^\/(private\/)?tmp\//.test(w.path) ? verdict(BLOCK, w.reason) : verdict(ASK, w.reason);
     }
     return verdict(SAFE);
   }
@@ -423,28 +521,39 @@ function unrollLoop(s) {
 }
 
 /** `cwd`: the folder the command starts in (default home); `own`: the runner's own folder (see checkWrite). */
-export function classifyCommand(cmd, home, { exists, cwd: start = null, own = null, readOnly = [] } = {}) {
+export function classifyCommand(cmd, home, { exists, cwd: start = null, own = null, readOnly = [], folderAccess = null, secondBrain = null } = {}) {
   home = slash(home);
   const s0 = String(cmd ?? '').trim();
   const s = unrollLoop(s0) ?? s0;
   if (!s) return verdict(BLOCK, 'That command is empty.');
   if (/:\s*\(\s*\)\s*\{.*:\s*\|\s*:.*\}/.test(s)) return verdict(BLOCK, 'That is a fork bomb.');
   if (/\b(curl|wget|fetch)\b[^|;&]*\|\s*(sudo\s+)?(ba|z|da|k|fi)?sh\b/.test(s) || /\bbase64\s+(-d|--decode|-D)\b[^|]*\|\s*(ba|z)?sh\b/.test(s)) return verdict(BLOCK, 'Downloading a script and running it straight away skips every check.');
+  const folderPolicy = normalizeFolderPolicy(folderAccess, home, { secondBrain, own });
+  const confineShell = folderPolicy.enabled && folderPolicy.confineShell;
+  if (confineShell && (/\$\(|`/.test(s))) {
+    return verdict(BLOCK, 'Command substitution ($(...) or backticks) is blocked under strict folder confinement.');
+  }
   const parts = splitCommand(s);
-  if (!parts) return verdict(ASK, "I couldn't read that command clearly.");
+  if (!parts) return confineShell ? verdict(BLOCK, "I couldn't parse that command safely under strict folder confinement.") : verdict(ASK, "I couldn't read that command clearly.");
   let level = SAFE, reason = '';
   // The folder each part runs in, so relative paths after a cd are checked where they really point. null: unknown.
   let cwd = start ? norm(start, home) : home;
+  if (confineShell) {
+    const startCheck = evaluateFolderAccess(cwd, home, 'read', folderPolicy);
+    if (!startCheck.allowed) return verdict(BLOCK, startCheck.reason);
+  }
   for (const p of parts) {
-    let v = checkSimple(p.text, p.pipeIn, home, cwd ?? home, { own, readOnly });
-    // Where it runs can't be told (cd into a wildcard or a variable): with read-only folders, nothing that changes.
+    let v = checkSimple(p.text, p.pipeIn, home, cwd ?? home, { own, readOnly, folderPolicy });
+    // Where it runs can't be told (cd into a wildcard or a variable): with read-only folders or strict confinement, block.
+    if (cwd == null && confineShell) return verdict(BLOCK, 'Cannot verify the working folder under strict folder confinement.');
     if (cwd == null && readOnly?.length && v.level !== SAFE) return verdict(BLOCK, `${READ_ONLY_REASON} I can't tell which folder that runs in, so I won't change anything there.`);
     if (cwd == null && v.level === SAFE) v = verdict(ASK, "I can't tell which folder that runs in.");
     // In a read-only folder only the looking commands run: anything that may change things is refused there.
     if (v.level !== BLOCK && v.level !== SAFE && cwd != null && inReadOnly(cwd, home, readOnly)) return verdict(BLOCK, READ_ONLY_REASON);
     for (const r of redirectTargets(p.text)) {
+      if (confineShell && /[$`*?{]/.test(r)) return verdict(BLOCK, `Dynamic redirect "${r}" is blocked under strict folder confinement.`);
       const t = /^~/.test(r) || isAbs(slash(r)) ? r : path.join(cwd ?? home, slash(r));
-      const w = checkWrite(t, home, { exists: !exists || !!exists(norm(t, home)), own, readOnly });
+      const w = checkWrite(t, home, { exists: !exists || !!exists(norm(t, home)), own, readOnly, folderAccess: folderPolicy });
       if (w.level === BLOCK) return verdict(BLOCK, w.reason);
       if ((w.level === ASK || cwd == null || /[$`*?{]/.test(r)) && v.level === SAFE) v = verdict(ASK, w.reason);
     }
@@ -454,6 +563,11 @@ export function classifyCommand(cmd, home, { exists, cwd: start = null, own = nu
       if (!t || t === '~') cwd = home;
       else if (cwd == null || /[$`*?]/.test(t) || t === '-') cwd = null;
       else cwd = norm(/^~/.test(t) || isAbs(slash(t)) ? t : path.join(cwd, slash(t)), home);
+      if (confineShell) {
+        if (cwd == null) return verdict(BLOCK, 'Changing to an unknown or dynamic folder is blocked under strict folder confinement.');
+        const cdCheck = evaluateFolderAccess(cwd, home, 'read', folderPolicy);
+        if (!cdCheck.allowed) return verdict(BLOCK, cdCheck.reason);
+      }
     }
     if (v.level === BLOCK) return v;
     if (v.level === ASK && level === SAFE) { level = ASK; reason = v.reason; }
@@ -470,7 +584,7 @@ const RUNNABLE = /\.(app|command|sh|bash|zsh|tool|terminal|scpt|scptd|applescrip
 const APP_DIRS = ['/Applications/', '/System/Applications/', '/System/Library/CoreServices/', '/usr/share/applications/', '/usr/local/share/applications/', '/var/lib/flatpak/exports/share/applications/', '/var/lib/snapd/desktop/applications/'];
 
 /** open: websites and mail, documents and folders, and apps by name. Not scripts, installers or odd links. */
-export function checkOpen(target, home, { executable = false } = {}) {
+export function checkOpen(target, home, { executable = false, folderAccess = null, secondBrain = null, own = null } = {}) {
   home = slash(home);
   const t = String(target ?? '').trim();
   if (!t) return verdict(BLOCK, 'Nothing to open.');
@@ -482,9 +596,9 @@ export function checkOpen(target, home, { executable = false } = {}) {
   }
   if (/^[~/.]/.test(t) || /^[a-z]:\\/i.test(t)) {
     const abs = norm(t, home);
-    const r = checkRead(abs, home);
-    if (r.level === BLOCK) return verdict(BLOCK, r.reason);
     const inApps = APP_DIRS.some((d) => abs.startsWith(d));
+    const r = checkRead(abs, home, { folderAccess: inApps ? null : folderAccess, secondBrain, own });
+    if (r.level === BLOCK) return verdict(BLOCK, r.reason);
     if ((RUNNABLE.test(abs) || executable) && !inApps) return verdict(BLOCK, `${t} is a script, installer or app that would run, so I won't open it. Open it yourself if you trust it.`);
     if (!inApps && SYSTEM_ROOTS.some((d) => abs === d || abs.startsWith(d + '/'))) return verdict(BLOCK, `${t} is a system file, so I won't open it.`);
     return verdict(SAFE);

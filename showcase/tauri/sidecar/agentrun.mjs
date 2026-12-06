@@ -72,7 +72,7 @@ async function run({ agent: a, model: md, content }) {
   const { tools: all } = createTools({
     // The overlay hears an operator take the cursor (and where each step lands), as it does for the chat's own act_in_app.
     allowActions: () => allow, ui: (m) => { if (m?.kind === 'hands') send({ t: 'ui', m }); }, openUrl: () => {}, onCommitments: () => {}, showList: () => {}, fmtWhen: (ms) => new Date(ms).toLocaleString(),
-    commitmentsText: () => '', userName: a.userName || 'The user', workdir: a.dir, own: a.dir, readOnly: () => a.readOnly ?? [], pointScale: () => pointScale(md.model ?? ''),
+    commitmentsText: () => '', userName: a.userName || 'The user', workdir: a.dir, own: a.dir, readOnly: () => a.readOnly ?? [], folderAccess: () => a.folderAccess ?? null, secondBrain: () => a.secondBrain ?? null, pointScale: () => pointScale(md.model ?? ''),
     // Its whole job is one request (nothing here starts a new one), so a yes covers one risky click, never the rest of the run.
     rememberAllow: false,
     ask: (opts, signal) => request({ t: 'ask', question: String(opts?.placeholder ?? '').slice(0, 300) }, signal).then((yes) => (yes ? 'yes' : null)),
@@ -110,7 +110,8 @@ async function run({ agent: a, model: md, content }) {
     model: md.model, system: agentSystem(a.type, { dir: a.dir, userName: a.userName, deliverTo: a.deliverTo, returns: a.returns }), tools, maxTurns: a.maxTurns ?? 80,
     thinking: md.thinking ?? undefined, signal: ctl.signal, priorMessages: [], transformContext: (msgs) => trimRun(msgs, budget),
   };
-  const Fake = process.env.JARVIS_FAKE_AGENT ? (await import(pathToFileURL(process.env.JARVIS_FAKE_AGENT).href)).default : null;
+  const allowFakeAgent = process.env.NODE_ENV === 'test' || process.env.JARVIS_TEST_MODE === '1' || !!process.env.JARVIS_DATA_DIR;
+  const Fake = allowFakeAgent && process.env.JARVIS_FAKE_AGENT ? (await import(pathToFileURL(process.env.JARVIS_FAKE_AGENT).href)).default : null;
   if (Fake) agent = new Fake({ ...common, provider: md.provider });
   else if (route === 'claude-code') agent = new ClaudeCodeAgent({ ...common, executable: md.cc.executable, env: md.cc.env, cwd: a.dir });
   // Codex runs headless with our tools served to it over MCP (codex.mjs); md.codex is the CLI to run.

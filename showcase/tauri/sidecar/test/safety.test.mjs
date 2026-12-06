@@ -606,3 +606,28 @@ console.log('safety loophole tests: passed');
   if (failures.length) { console.error(failures.join('\n')); process.exit(1); }
   console.log('safety (read-only tree) tests: passed');
 }
+
+// Strict folder access: disabled by default, and when enabled restricts read/write/open/shell to approved rules.
+{
+  const H = '/Users/k';
+  const fa = {
+    enabled: true,
+    confineShell: true,
+    rules: [
+      { id: 'w', path: '~/Projects', access: 'write' },
+      { id: 'r', path: '~/Projects/ref', access: 'read' },
+      { id: 'd', path: '~/Projects/ref/secret', access: 'deny' },
+    ],
+  };
+  assert.equal(checkRead('~/Documents/a.txt', H, { folderAccess: { enabled: false, rules: [] } }).level, SAFE, 'disabled folderAccess keeps default behavior');
+  assert.equal(checkRead('~/Documents/a.txt', H, { folderAccess: fa }).level, BLOCK, 'read outside approved folders blocked');
+  assert.equal(checkRead('~/Projects/app.js', H, { folderAccess: fa }).level, SAFE, 'read inside approved folder allowed');
+  assert.equal(checkWrite('~/Projects/ref/doc.md', H, { folderAccess: fa }).level, BLOCK, 'write inside read-only rule blocked');
+  assert.equal(checkRead('~/Projects/ref/secret/k.txt', H, { folderAccess: fa }).level, BLOCK, 'deny child overrides read-only parent');
+  assert.equal(checkOpen('~/Documents/a.txt', H, { folderAccess: fa }).level, BLOCK, 'open file outside approved folders blocked');
+  assert.equal(checkOpen('/Applications/Safari.app', H, { folderAccess: fa }).level, SAFE, 'apps in /Applications stay openable');
+  assert.equal(classifyCommand('ls -la', H, { cwd: '/Users/k/Projects', folderAccess: fa }).level, SAFE, 'safe command in approved cwd');
+  assert.equal(classifyCommand('cd ~/Documents && ls', H, { cwd: '/Users/k/Projects', folderAccess: fa }).level, BLOCK, 'cd out of approved folder blocked');
+  assert.equal(classifyCommand('cat $(pwd)/app.js', H, { cwd: '/Users/k/Projects', folderAccess: fa }).level, BLOCK, 'command substitution blocked under confinement');
+  console.log('safety (folder access) tests: passed');
+}

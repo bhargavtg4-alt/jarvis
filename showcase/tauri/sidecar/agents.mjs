@@ -319,10 +319,13 @@ export function createAgents({ fork, ui, config, root, userName = 'The user', ru
     if (type === 'operator' && running().some((x) => x.type === 'operator')) throw new Error(`An operator is already working on the screen, and two would fight over the mouse and keys. Tell ${userName}: wait for it, or stop it and ask again.`);
     const cap = md.provider === 'local' ? LIMITS.local : LIMITS.running, busy = running().length;
     if (busy >= cap) throw new Error(`${busy} agent${busy === 1 ? ' is' : 's are'} already working, and ${cap} at once is the most${md.provider === 'local' ? ' on a local model' : ''}. Tell ${userName}: they can stop one (or wait for one to finish) and ask again.`);
+    const rawFa = config.folderAccess?.() ?? null;
+    const agentFa = rawFa?.enabled && rawFa.confineAgents !== false ? rawFa : null;
+    const agentSb = config.secondBrain?.() ?? null;
     let to = null;
     if (deliverTo) {
       to = path.resolve(String(deliverTo).replace(/^~(?=$|\/|\\)/, home));
-      const v = safety.checkWrite(path.join(to, 'x'), home);
+      const v = safety.checkWrite(path.join(to, 'x'), home, { folderAccess: agentFa, secondBrain: agentSb });
       if (v.level === 'block') throw new Error(`Can't deliver to ${deliverTo}: ${v.reason}`);
     }
     let a;
@@ -352,7 +355,7 @@ export function createAgents({ fork, ui, config, root, userName = 'The user', ru
         images.push(img); given.push(`inputs/${name} (the picture ${userName} sent; you can see it above)`);
         continue;
       }
-      const v = safety.checkRead(String(item).replace(/^~(?=$|\/|\\)/, home), home);
+      const v = safety.checkRead(String(item).replace(/^~(?=$|\/|\\)/, home), home, { folderAccess: agentFa, secondBrain: agentSb });
       if (v.level === 'block') throw new Error(`Can't give it ${item}: ${v.reason}`);
       const st = await fs.promises.stat(v.path).catch(() => null);
       if (!st?.isFile()) throw new Error(`${item} isn't a file. Give files, not folders (it can read a folder by its path in the brief).`);
@@ -374,7 +377,7 @@ export function createAgents({ fork, ui, config, root, userName = 'The user', ru
     const content = images.length ? [{ type: 'text', text }, ...images] : text;
     await saveState(a);
     agents.set(a.id, a);
-    spawn(a, { t: 'start', agent: { id: a.id, type: a.type, dir: a.dir, deliverTo: a.deliverTo, returns: a.returns, userName, allow: config.allowActions(), readOnly: config.readOnly?.() ?? [], maxTurns: LIMITS.turns }, model: md, content });
+    spawn(a, { t: 'start', agent: { id: a.id, type: a.type, dir: a.dir, deliverTo: a.deliverTo, returns: a.returns, userName, allow: config.allowActions(), readOnly: config.readOnly?.() ?? [], folderAccess: agentFa, secondBrain: agentSb, maxTurns: LIMITS.turns }, model: md, content });
     tell('launch', a);
     log('agent_start', { id: a.id, type: a.type, provider: md.provider, model: md.model, route: md.route, run: a.runs });
     return a;

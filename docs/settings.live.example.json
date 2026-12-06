@@ -3,5 +3,16 @@
   "liveModel": "gemini-3.8-live",
   "liveVoice": "Charon",
   "allowActions": false,
-  "secondBrain": { "root": "~/Notes" }
+  "secondBrain": { "root": "~/Notes" },
+  "folderAccess": {
+    "enabled": true,
+    "mode": "strict",
+    "confineShell": true,
+    "confineAgents": true,
+    "allowSecondBrain": true,
+    "rules": [
+      { "id": "projects", "path": "~/Projects", "access": "write", "label": "Active projects" },
+      { "id": "reference", "path": "~/Documents/Reference", "access": "read", "label": "Read-only docs" }
+    ]
+  }
 }

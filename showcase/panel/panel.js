@@ -1114,6 +1114,80 @@
         btn(create ? 'Create' : 'Save', save, { k: 'sbsave', kind: 'primary', disabled: !sb.form.root || SB_LOCS.some(([k]) => sb.status?.[k]?.status === 'bad') })), null),
     ];
   }
+  // ---------------------------------------------------------------- Folder access
+  const FA_LEVELS = [['read', 'Read-Only'], ['write', 'Read-Write'], ['deny', 'Deny']];
+  const FA_TIPS = {
+    read: 'Jarvis can read, list, search, and open files here, but cannot create, modify, or delete them.',
+    write: 'Jarvis can read, create, modify, and run confined commands inside this folder.',
+    deny: 'Explicitly block this folder even when a parent folder is approved.',
+  };
+  function faState() {
+    if (!ui.fa) ui.fa = { path: '', access: 'read', label: '', err: '' };
+    return ui.fa;
+  }
+  async function faPick() {
+    const fa = faState();
+    const dir = await pickFor('Choose a folder for Jarvis', fa.path || state.secondBrain?.home || null);
+    if (!dir) return;
+    fa.path = dir;
+    fa.err = '';
+    render('fa-path');
+  }
+  function faAdd() {
+    const fa = faState();
+    const p = fa.path.trim();
+    if (!p) { fa.err = 'Enter or choose a folder path first.'; render('fa-path'); return; }
+    fa.err = '';
+    send({ type: 'folderaccess', op: 'add', path: p, access: fa.access, label: fa.label.trim() });
+    fa.path = '';
+    fa.label = '';
+    render('fa-add');
+  }
+  function folderAccessPage() {
+    const fa = faState();
+    const cfg = state.folderAccess ?? { enabled: false, confineShell: true, confineAgents: true, allowSecondBrain: true, rules: [] };
+    const rules = Array.isArray(cfg.rules) ? cfg.rules : [];
+    const flip = (patch) => send({ type: 'folderaccess', op: 'toggle', ...patch });
+    const pathField = el('span', { className: 'px field' }, el('input', {
+      id: 'fa-path', 'data-k': 'fa-path', value: fa.path, placeholder: state.os === 'win' ? 'C:\\Users\\you\\Projects' : '~/Projects',
+      'aria-label': 'Folder path', type: 'text', autocomplete: 'off', spellcheck: false, maxLength: 300,
+      on: { input: (e) => { fa.path = e.target.value; fa.err = ''; } },
+    }));
+    const labelField = el('span', { className: 'px field' }, el('input', {
+      id: 'fa-label', 'data-k': 'fa-label', value: fa.label, placeholder: 'Optional label (e.g. Client work)',
+      'aria-label': 'Folder label', type: 'text', autocomplete: 'off', spellcheck: false, maxLength: 80,
+      on: { input: (e) => { fa.label = e.target.value; } },
+    }));
+    const rows = rules.length
+      ? el('ul', { className: 'list' }, rules.map((r) => el('li', { className: 'item' },
+          el('div', { className: 'setting' },
+            el('span', {}, r.label || r.path,
+              r.label ? el('small', { title: r.path, textContent: r.path }) : null),
+            link('Remove', () => send({ type: 'folderaccess', op: 'remove', id: r.id }), { k: `fa-rm:${r.id}`, danger: true, aria: `Remove folder rule for ${r.path}` })),
+          picks(`Access level for ${r.path}`, FA_LEVELS, r.access, (v) => send({ type: 'folderaccess', op: 'access', id: r.id, access: v }), `fa-lvl-${r.id}`, FA_TIPS))))
+      : el('div', { className: 'setting' },
+          el('span', {}, 'No folders approved yet',
+            el('small', { className: 'wrap', textContent: cfg.enabled ? 'Strict mode is on: Jarvis cannot read or write any personal files until you approve a folder.' : 'Strict mode is off.' })));
+    return [
+      group('Folder access', 'Restrict Jarvis to specific folders on your computer. Secrets (.ssh, .env, keychains) stay blocked even inside approved folders.', null,
+        toggle('Strict allowlist (block outside folders)', 'Only approved folders can be read, written, or opened. Everything else is blocked.', cfg.enabled, () => flip({ enabled: !cfg.enabled }), 'fa-enabled'),
+        toggle('Confine shell commands', 'Block terminal commands that leave approved folders or use subshells to bypass folder rules.', cfg.confineShell !== false, () => flip({ confineShell: cfg.confineShell === false }), 'fa-shell'),
+        toggle('Confine background agents', 'Enforce the same folder rules on background subagents, Claude Code, and Codex.', cfg.confineAgents !== false, () => flip({ confineAgents: cfg.confineAgents === false }), 'fa-agents'),
+        toggle('Include Second brain folder', 'Automatically grant Read-Write access to your configured Second brain folder.', cfg.allowSecondBrain !== false, () => flip({ allowSecondBrain: cfg.allowSecondBrain === false }), 'fa-sb')),
+      group('Add a folder', 'More specific child rules override parent folders (for example, Deny a subfolder inside a Read-Write parent).', null,
+        el('div', { className: 'setting' },
+          el('span', {}, 'Folder path', el('small', { textContent: 'Broad roots like / or ~ are rejected for Read/Write rules.' })),
+          link('Choose folder…', faPick, { k: 'fa-pick', aria: 'Choose a folder to add to folder access' })),
+        el('div', { className: 'keyform' }, pathField),
+        el('div', { className: 'keyform' }, labelField),
+        picks('Permission level', FA_LEVELS, fa.access, (v) => { fa.access = v; render(`fa-new:${v}`); }, 'fa-new', FA_TIPS),
+        fa.err ? el('p', { className: 'wrap late', textContent: fa.err }) : null,
+        el('div', { className: 'setting' },
+          el('span', {}),
+          btn('Add folder', faAdd, { k: 'fa-add', kind: 'primary' }))),
+      group('Configured folders', 'Evaluated by most specific path first; Deny always wins on a tie.', rules.length, rows),
+    ];
+  }
   // ---------------------------------------------------------------- What's new
   // One change per row, from whatsnew.json (written with each commit): this update's first, lit, then the rest.
   // This update: everything since the version they updated from (whatsNewFrom), else this version's own.
@@ -1151,7 +1225,7 @@
   }
 
   // ---------------------------------------------------------------- render
-  const PANES = { home, memory, abilities: abilitiesPage, model: modelPage, appearance: appearancePage, speaking: speakingPage, listening: listeningPage, shortcuts: shortcutsPage, general: generalPage, secondbrain: secondBrainPage, whatsnew: whatsNewPage };
+  const PANES = { home, memory, abilities: abilitiesPage, model: modelPage, appearance: appearancePage, speaking: speakingPage, listening: listeningPage, shortcuts: shortcutsPage, general: generalPage, secondbrain: secondBrainPage, folderaccess: folderAccessPage, whatsnew: whatsNewPage };
   // focusKey: what to focus after (a data-k, or an element id); otherwise whatever had focus keeps it.
   function render(focusKey, animate = false) {
     if (!state) return;
@@ -1312,6 +1386,12 @@
     }
     else if (m.kind === 'note') note(m.text, m.bad, m.copy);
     else if (m.kind === 'brain') onBrain(m);
+    else if (m.kind === 'folderaccess_error') {
+      const fa = faState();
+      fa.err = m.error || 'Could not add that folder.';
+      note(fa.err, true);
+      if (tab === 'folderaccess') render();
+    }
     else if (m.kind === 'copied' && m.which === 'problem') note(m.ok ? 'Copied the error details. Paste them into your report.' : "Couldn't copy the error details. Try Save diagnostics.", !m.ok);
     else if (m.kind === 'copied') {
       if (!m.ok && state?.bind?.[m.which]) { ui.bindShown.add(m.which); render(`bind-${m.which}`); }
@@ -1394,7 +1474,13 @@
       fallbacks: { on: true, slots: ['gemini:gemini-3.8-flash', ''], limited: [{ label: 'Claude', until: at + 40 * 60e3 }], using: 'gemini:gemini-3.8-flash' },
       // Effort per slot: '' is automatic (low); computer use is set to High, and backup 1 (Gemini, which only thinks at High) too.
       efforts: { default: '', computer: 'high', code: '', agents: '', draw: '', web: '', backup1: 'high', backup2: '' },
-      voice: { on: true, keys: '⌃⌥', ready: true, mac: true, lang: 'auto', langOnline: null, studioSpeak: 'short', mute: true, autoListen: q.has('listen'), listenEvery: false, listenSecs: 8, listenChoices: [3, 5, 8, 10, 15], mics: [{ id: 'BuiltIn', name: 'MacBook Pro Microphone' }, { id: 'airpods', name: 'AirPods Pro' }], mic: '', micAuto: 'MacBook Pro Microphone', wake: !q.has('nowake'), wakeWord: false, wakeName: 'Jarvis', download: null }, askKeys: '⌥⌘', brief: { on: true, todoist: false, canTodoist: true }, focus: { until: null, task: '', list: ['YouTube', 'Reddit', 'X', 'Steam', 'Netflix'], custom: false }, sync: { dir: '', at: null, error: null, paused: false }, secondBrain: { saved: null, using: null, missing: false, found: [], home: '/Users/you' }, shortcuts: { talk: { value: 'control+option', pairs: [['control+option', 'Control+Option'], ['option+command', 'Option+Command'], ['control+command', 'Control+Command'], ['control+shift', 'Control+Shift'], ['option+shift', 'Option+Shift']] }, keys: [{ id: 'summon', words: 'Control+Option+S' }, { id: 'snap', words: 'Control+Option+A' }, { id: 'list', words: 'Control+Option+L' }] }, writeKeys: { value: 'option+command', pairs: [['option+command', 'Option+Command'], ['control+command', 'Control+Command'], ['control+shift', 'Control+Shift'], ['option+shift', 'Option+Shift']] },
+      voice: { on: true, keys: '⌃⌥', ready: true, mac: true, lang: 'auto', langOnline: null, studioSpeak: 'short', mute: true, autoListen: q.has('listen'), listenEvery: false, listenSecs: 8, listenChoices: [3, 5, 8, 10, 15], mics: [{ id: 'BuiltIn', name: 'MacBook Pro Microphone' }, { id: 'airpods', name: 'AirPods Pro' }], mic: '', micAuto: 'MacBook Pro Microphone', wake: !q.has('nowake'), wakeWord: false, wakeName: 'Jarvis', download: null }, askKeys: '⌥⌘', brief: { on: true, todoist: false, canTodoist: true }, focus: { until: null, task: '', list: ['YouTube', 'Reddit', 'X', 'Steam', 'Netflix'], custom: false }, sync: { dir: '', at: null, error: null, paused: false }, secondBrain: { saved: null, using: null, missing: false, found: [], home: '/Users/you' },
+      folderAccess: { enabled: true, defaultAction: 'deny', confineShell: true, confineAgents: true, allowSecondBrain: true, rules: [
+        { id: 'r1', path: '/Users/you/Projects/jarvis-sandbox', access: 'write', label: 'Sandbox workspace' },
+        { id: 'r2', path: '/Users/you/Documents/Reference', access: 'read', label: 'Reference docs' },
+        { id: 'r3', path: '/Users/you/Projects/jarvis-sandbox/secrets', access: 'deny', label: 'Blocked subdir' },
+      ] },
+      shortcuts: { talk: { value: 'control+option', pairs: [['control+option', 'Control+Option'], ['option+command', 'Option+Command'], ['control+command', 'Control+Command'], ['control+shift', 'Control+Shift'], ['option+shift', 'Option+Shift']] }, keys: [{ id: 'summon', words: 'Control+Option+S' }, { id: 'snap', words: 'Control+Option+A' }, { id: 'list', words: 'Control+Option+L' }] }, writeKeys: { value: 'option+command', pairs: [['option+command', 'Option+Command'], ['control+command', 'Control+Command'], ['control+shift', 'Control+Shift'], ['option+shift', 'Option+Shift']] },
       sound: true, notch: q.has('notch') || q.has('capsule') ? 'drop' : null, notchReal: q.has('notch'), actions: false, skipAllow: false, login: { on: true },
       update: { available: new URLSearchParams(location.search).has('update') && new URLSearchParams(location.search).get('update') !== 'failed' ? '0.9.1' : null, installing: false, checking: false, result: null },
       intro: false,
@@ -1448,6 +1534,21 @@
       if (sbm?.type === 'secondbrain' && (sbm.op === 'save' || sbm.op === 'create')) {
         s.secondBrain = { saved: { ...sbm.form }, using: { ...sbm.form }, missing: false, found: ['raw', 'context (wiki)', 'projects', 'skills'] };
         setTimeout(() => window.__panel({ kind: 'state', state: s }), 120);
+      }
+      if (sbm?.type === 'folderaccess') {
+        const fa = s.folderAccess;
+        if (sbm.op === 'toggle') {
+          for (const k of ['enabled', 'confineShell', 'confineAgents', 'allowSecondBrain']) if (typeof sbm[k] === 'boolean') fa[k] = sbm[k];
+        } else if (sbm.op === 'add') {
+          const p = String(sbm.path || '').trim();
+          if (p === '/' || p === '~') { setTimeout(() => window.__panel({ kind: 'folderaccess_error', error: 'Cannot approve root or home folder.' }), 60); return null; }
+          fa.rules = [...fa.rules.filter((r) => r.path.toLowerCase() !== p.toLowerCase()), { id: `r${Date.now()}`, path: p, access: sbm.access || 'read', label: sbm.label || '' }];
+        } else if (sbm.op === 'access') {
+          fa.rules = fa.rules.map((r) => (r.id === sbm.id ? { ...r, access: sbm.access } : r));
+        } else if (sbm.op === 'remove') {
+          fa.rules = fa.rules.filter((r) => r.id !== sbm.id);
+        }
+        setTimeout(() => window.__panel({ kind: 'state', state: s }), 80);
       }
       if (id === 'lite') { s.lite = !s.lite; setTimeout(() => window.__panel({ kind: 'state', state: s }), 120); }
       if (id === 'hybrid') { s.hybrid.on = !s.hybrid.on; setTimeout(() => window.__panel({ kind: 'state', state: s }), 120); }
