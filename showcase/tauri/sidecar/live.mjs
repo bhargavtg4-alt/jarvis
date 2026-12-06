@@ -29,7 +29,7 @@ export const geminiConnect = (key, load = () => import('@google/genai')) => asyn
 export function reasonFor(text) {
   const s = String(text ?? '');
   if (/api[ _-]?key|permission[ _-]?denied|unauthori[sz]ed|response: 40[13]\b/i.test(s)) return 'key';
-  if (/quota|resource[ _-]?exhausted|rate[ -]?limit/i.test(s)) return 'quota';
+  if (/quota|resource[ _-]?exhausted|rate[ -]?limit|\b429\b|too many requests/i.test(s)) return 'quota';
   return null;
 }
 
@@ -41,8 +41,10 @@ export const val = (x) => (typeof x === 'function' ? x() : x);
  * key, systemInstruction and tools may be values or functions (read again on every connect, so a reconnect gets
  * fresh context). connect defaults to the real Gemini socket for the key.
  */
-export function createLive({ emit, key, model = DEFAULT_LIVE_MODEL, voice, systemInstruction = '', tools, connect }) {
+export function createLive({ emit, key, model = DEFAULT_LIVE_MODEL, voice, systemInstruction = '', tools, connect, onKeySuccess, onKeyFailure }) {
   let session = null, gen = 0, handle = null, stopped = true, tries = 0;
+  let activeKey = null, reportedOk = false;
+  const triedKeys = new Set();
   let turn = 0, audioOut = false, heard = '', said = '';
   let userTurn = true; // the next words heard start a new turn of theirs
   const live = { state: 'closed' };
@@ -79,6 +81,7 @@ export function createLive({ emit, key, model = DEFAULT_LIVE_MODEL, voice, syste
 
   function onMessage(m) {
     tries = 0;
+    if (!reportedOk && activeKey) { reportedOk = true; onKeySuccess?.(activeKey); }
     if (m.sessionResumptionUpdate?.resumable && m.sessionResumptionUpdate.newHandle) handle = m.sessionResumptionUpdate.newHandle;
     if (m.goAway) { if (handle) open(true); return; }
     if (userTurn && m.serverContent?.inputTranscription?.text) { userTurn = false; emit({ type: 'turn' }); }
@@ -114,22 +117,41 @@ export function createLive({ emit, key, model = DEFAULT_LIVE_MODEL, voice, syste
     if (c.turnComplete) { endTurn(); setState('listening'); }
   }
 
+  function handleKeyFailure(why, message) {
+    if (activeKey) {
+      triedKeys.add(activeKey);
+      onKeyFailure?.(activeKey, { reason: why, message });
+      if (stopped) return;
+    }
+    if (typeof key === 'function' && triedKeys.size < 10) {
+      const next = val(key);
+      if (next && next !== activeKey && !triedKeys.has(next)) {
+        handle = null;
+        return open(false, next);
+      }
+    }
+    fail(why, message);
+  }
+
   function onClose(e) {
     const why = reasonFor(e?.reason);
+    if (why === 'key' || why === 'quota') return handleKeyFailure(why, e.reason);
     if (why) return fail(why, e.reason);
     if (!handle) return fail('dropped', e?.reason || `The Live call closed (code ${e?.code ?? '?'})`);
     open(true);
   }
 
   // Opens a connection (a resumption when resuming); the one before it, if any, is hung up and ignored from then on.
-  async function open(resuming) {
+  async function open(resuming, forcedKey) {
     if (resuming && ++tries > RETRIES) return fail('dropped', 'The Live call kept dropping');
     const g = ++gen, old = session;
     let ready = false; // until connect() returns, a failure comes back as its error, not as a close
     session = null;
     try { old?.close(); } catch {}
     if (!resuming) setState('connecting');
-    const k = val(key);
+    const k = forcedKey ?? val(key);
+    activeKey = k;
+    reportedOk = false;
     if (!k) return fail('key', 'No Gemini key: add one on the keys card');
     try {
       const s = await (connect ?? geminiConnect(k))({
@@ -146,7 +168,9 @@ export function createLive({ emit, key, model = DEFAULT_LIVE_MODEL, voice, syste
       setState('listening');
     } catch (err) {
       if (g !== gen || stopped) return;
-      fail(reasonFor(err?.message) ?? 'network', err?.message);
+      const why = reasonFor(err?.message);
+      if (why === 'key' || why === 'quota') return handleKeyFailure(why, err?.message);
+      fail(why ?? 'network', err?.message);
     }
   }
 
@@ -155,6 +179,7 @@ export function createLive({ emit, key, model = DEFAULT_LIVE_MODEL, voice, syste
     async start() {
       if (!stopped) return;
       stopped = false; handle = null; tries = 0; userTurn = true;
+      triedKeys.clear();
       await open(false);
     },
     stop() {

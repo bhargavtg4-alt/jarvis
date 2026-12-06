@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { createSpeaker, BEATS, bundledBeats, PROVIDERS, trimSilence, voiceProblemText } from '../speaker.mjs';
+import { createKeyPool } from '../keypool.mjs';
 import { FISH_MODELS } from '../fish.mjs';
 import { readFileSync } from 'node:fs';
 
@@ -547,4 +548,81 @@ console.log('bundled beats: passed');
   assert.deepEqual(feels, [['joy', 7], [null, 26], ['sad', 35]], 'the beat and spoken text before each; no repeat; no cue is a plain face');
   assert.ok(out.filter((m) => 'feel' in m).every((m) => m.id === r.id && m.kind === 'speech'));
   console.log('speaker feeling tests: passed');
+}
+
+{ // Gemini keyPool + baseUrl: routes through baseUrl, rotates on 429 before audio, replays said+end, marks success, reports once exhausted.
+  made.length = 0;
+  const out = [], problems = [], acctCalls = [];
+  const pool = createKeyPool({ keys: ['AIza-key-1111', 'AIza-key-2222'] });
+  const sp = createSpeaker({
+    emit: (m) => out.push(m),
+    onProblem: (p) => problems.push(p),
+    FishVoiceImpl: FakeVoice,
+    account: async () => ({ ok: true, credit: 4.5 }),
+    providers: {
+      gemini: {
+        ...PROVIDERS.gemini,
+        Voice: FakeVoice,
+        account: async (k, opts) => { acctCalls.push({ k, opts }); return { ok: true, credit: null }; },
+      },
+    },
+    beatPhrases: [],
+    bundled: () => null,
+  });
+
+  sp.setProvider('gemini');
+  sp.setBaseUrl('  http://127.0.0.1:8000///  ');
+  sp.setKeyPool(pool);
+  assert.equal(sp.on, true, 'active when Gemini keyPool has keys');
+  assert.deepEqual(await sp.check(), { ok: true, credit: null });
+  assert.equal(acctCalls[0].opts.baseUrl, 'http://127.0.0.1:8000');
+
+  // Probe uses pool + baseUrl; explicit setKey overrides pool for candidate probing.
+  const pPool = sp.probe('Ping.');
+  assert.equal(made.at(-1).baseUrl, 'http://127.0.0.1:8000');
+  made.at(-1).onAudio(new Uint8Array([0, 0]));
+  assert.deepEqual(await pPool, { ok: true });
+
+  sp.setKey('AIza-candidate-9'); await tick();
+  const pExplicit = sp.probe('Candidate.');
+  assert.equal(made.at(-1).key, 'AIza-candidate-9');
+  assert.equal(made.at(-1).baseUrl, 'http://127.0.0.1:8000');
+  made.at(-1).onAudio(new Uint8Array([0, 0]));
+  assert.deepEqual(await pExplicit, { ok: true });
+  sp.setKeyPool(pool); // clear explicitKey back to pool
+
+  // Start reply: first key fails with 429 before audio -> rotates to second untried key, replays sentences + end(), emits audio cleanly.
+  const beforeMade = made.length;
+  const r = sp.start();
+  r.say('Hello.'); r.say('World.'); r.end();
+  const firstVoice = made[beforeMade];
+  assert.equal(firstVoice.baseUrl, 'http://127.0.0.1:8000');
+  const firstKey = firstVoice.key;
+  const secondExpected = firstKey === 'AIza-key-1111' ? 'AIza-key-2222' : 'AIza-key-1111';
+  await firstVoice.onError(Object.assign(new Error('Gemini is rate limiting (the free allowance may be used up for now)'), { heard: false, status: 429 }));
+  assert.equal(made.length, beforeMade + 2, 'rotated to second key');
+  const secondVoice = made[beforeMade + 1];
+  assert.equal(secondVoice.key, secondExpected);
+  assert.equal(secondVoice.baseUrl, 'http://127.0.0.1:8000');
+  assert.deepEqual(secondVoice.said, ['Hello.', 'World.']);
+  assert.equal(secondVoice.ended, true);
+  secondVoice.onAudio(new Uint8Array([1, 0, 2, 0]));
+  secondVoice.onEnd();
+  assert.deepEqual(problems, [], 'no problem reported when rotation succeeds');
+  assert.ok(out.some((m) => m.kind === 'speech' && m.id === r.id && m.pcm));
+  assert.deepEqual(out.at(-1), { kind: 'speech', id: r.id, end: true, chars: 13 });
+
+  const st = pool.status();
+  const failedEntry = st.keys.find((e) => e.available === false);
+  const okEntry = st.keys.find((e) => e.success === 1);
+  assert.ok(failedEntry, 'failing key entered backoff');
+  assert.ok(okEntry, 'healthy key recorded markSuccess');
+
+  // Exhaust all pool keys: second reply starts on remaining key, fails with 429, reports failure cleanly.
+  const r2 = sp.start(); r2.say('Last.'); r2.end();
+  await made.at(-1).onError(Object.assign(new Error('Gemini is rate limiting (the free allowance may be used up for now)'), { heard: false, status: 429 }));
+  assert.equal(problems.length, 1);
+  assert.match(problems[0], /rate limiting/);
+  assert.equal(sp.start(), null, 'all keys in backoff: start returns null');
+  console.log('speaker keypool tests: passed');
 }

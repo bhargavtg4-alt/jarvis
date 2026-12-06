@@ -6,6 +6,7 @@
 import { CUE, VOICE_CUES } from './speech.mjs';
 
 export const GEMINI_API = 'https://generativelanguage.googleapis.com/v1beta';
+const apiBase = (baseUrl) => (typeof baseUrl === 'string' ? baseUrl.trim().replace(/\/+$/, '') : '') || GEMINI_API;
 // Priciest first, like Fish's: a reply that fails on Flash before any audio is tried again on Flash Lite.
 export const GEMINI_MODELS = ['gemini-3.8-flash-tts', 'gemini-3.8-flash-lite-tts'];
 // The one used unless the user picks the other: the fast, cheap one.
@@ -68,9 +69,9 @@ export const speechRequest = (text, { voice = GEMINI_DEFAULT_VOICE, model = GEMI
 });
 
 /** Is the key good? Never throws. Same answer shape as fishAccount; Gemini has no credit to read. */
-export async function geminiAccount(key, { fetchImpl = fetch, timeout = 6000 } = {}) {
+export async function geminiAccount(key, { fetchImpl = fetch, timeout = 6000, baseUrl } = {}) {
   try {
-    const r = await fetchImpl(`${GEMINI_API}/models?pageSize=1`, { headers: { 'x-goog-api-key': key }, signal: AbortSignal.timeout(timeout) });
+    const r = await fetchImpl(`${apiBase(baseUrl)}/models?pageSize=1`, { headers: { 'x-goog-api-key': key }, signal: AbortSignal.timeout(timeout) });
     // A bad key is a 400 ("API_KEY_INVALID"), not a 401; this request has nothing else that could be invalid.
     if (r.status === 400 || r.status === 401 || r.status === 403) return { ok: false, reason: 'key' };
     if (!r.ok) return { ok: false, reason: 'network' };
@@ -87,8 +88,9 @@ export async function geminiAccount(key, { fetchImpl = fetch, timeout = 6000 } =
  * It never says a failure is the key's fault: a 400 is also what an unknown voice gets. The speaker checks.
  */
 export class GeminiVoice {
-  constructor({ key, voice = GEMINI_DEFAULT_VOICE, model = GEMINI_MODEL, fetchImpl = fetch, onAudio, onEnd, onError, audioTimeout = 8000, maxInFlight = MAX_IN_FLIGHT }) {
+  constructor({ key, voice = GEMINI_DEFAULT_VOICE, model = GEMINI_MODEL, baseUrl, fetchImpl = fetch, onAudio, onEnd, onError, audioTimeout = 8000, maxInFlight = MAX_IN_FLIGHT }) {
     Object.assign(this, { key, voice, model, fetchImpl, onAudio, onEnd, onError, audioTimeout, maxInFlight });
+    this.baseUrl = apiBase(baseUrl);
     this.jobs = []; // one per sentence, in the order said: { text, style, chunks, state: waiting → running → done }
     this.head = 0; // the sentence whose audio is being handed on now
     this.state = 'open'; // open → ending → done
@@ -128,13 +130,13 @@ export class GeminiVoice {
     const arm = () => { clearTimeout(job.timer); job.timer = setTimeout(() => this.fail(new Error('Gemini stopped sending audio')), this.audioTimeout); };
     arm();
     try {
-      const r = await this.fetchImpl(`${GEMINI_API}/interactions`, {
+      const r = await this.fetchImpl(`${this.baseUrl}/interactions`, {
         method: 'POST', headers: { 'x-goog-api-key': this.key, 'content-type': 'application/json' },
         body: JSON.stringify(speechRequest(job.text, { voice: this.voice, model: this.model, style: [job.style, GEMINI_PACE].filter(Boolean).join(', ') })), signal: this.stopper.signal,
       });
       if (!r.ok) {
         const said = (await r.text().catch(() => '')).match(/"message"\s*:\s*"((?:\\.|[^"\\])*)"/)?.[1];
-        throw Object.assign(new Error(r.status === 429 ? 'Gemini is rate limiting (the free allowance may be used up for now)' : `Gemini: ${said ?? `error ${r.status}`}`), { status: r.status });
+        throw Object.assign(new Error(r.status === 429 ? 'Gemini is rate limiting (the free allowance may be used up for now)' : `Gemini: ${said ?? `error ${r.status}`}`), { status: r.status, headers: r.headers });
       }
       const text = new TextDecoder();
       let rest = '', got = false;
@@ -144,7 +146,10 @@ export class GeminiVoice {
         if (s[0] !== '{') return;
         let m;
         try { m = JSON.parse(s); } catch { return; }
-        if (m.error) throw new Error(`Gemini: ${m.error.message ?? 'error'}`);
+        if (m.error) {
+          const status = m.error.code ?? m.error.status;
+          throw Object.assign(new Error(`Gemini: ${m.error.message ?? 'error'}`), status !== undefined ? { status } : {});
+        }
         if (m.delta?.type !== 'audio' || !m.delta.data) return;
         const pcm = this.whole(job, Buffer.from(m.delta.data, 'base64'));
         if (!pcm.length) return;

@@ -19,6 +19,7 @@ import { DEFAULT_VOICE, FISH_MODELS, FREE_MODEL, FishVoice, RATE, fishAccount } 
 import { StudioVoice, studioStatus } from './voicestudio.mjs';
 import { cueFeel } from './speech.mjs';
 import { GEMINI_DEFAULT_VOICE, GEMINI_MODEL, GEMINI_MODELS, GEMINI_PITCH, GEMINI_RATE, GeminiVoice, geminiAccount } from './gemini.mjs';
+import { isInvalidGeminiKeyError, isRetryableGeminiError } from './keypool.mjs';
 
 // The services that can speak. models: priciest first, the pick and the ones after it are tried in turn; pick:
 // the one used until the user picks (else the first); freeModel: the one for an account with no credit; rate:
@@ -86,7 +87,12 @@ export function createSpeaker({ emit, onProblem = () => {}, log = () => {}, Fish
   keepWarmMs = KEEP_WARM_MS, keepWarmIdleMs = KEEP_WARM_IDLE_MS, studioQuietMs = STUDIO_QUIET_MS, now = () => Date.now(), setTimer = (f, ms) => setTimeout(f, ms), clearTimer = (h) => clearTimeout(h) }) {
   const all = { ...PROVIDERS, fish: { ...PROVIDERS.fish, Voice: FishVoiceImpl, account }, ...providers };
   let P = all.fish; // the service in use
-  let key = null, voice = P.defaultVoice, pref = P.pick ?? P.models[0], model = pref, seq = 0, current = null, checking = null;
+  let key = null, baseUrl = null, keyPool = null, poolSig = '', explicitKey = false;
+  let voice = P.defaultVoice, pref = P.pick ?? P.models[0], model = pref, seq = 0, current = null, checking = null;
+  const usePool = (p = P) => p.id === 'gemini' && !!keyPool && !explicitKey;
+  const resolveKey = (p = P) => (usePool(p) ? (keyPool.nextAvailable()?.key ?? null) : key);
+  const fallbackKey = (p = P) => resolveKey(p) ?? (usePool(p) ? (keyPool?.exportKeys?.()[0] ?? key) : key);
+  const geminiOpts = (p = P) => (p.id === 'gemini' && baseUrl ? { baseUrl } : {});
   // The pick and the cheaper ones after it (models run from priciest to free).
   const chain = () => P.models.slice(Math.max(0, P.models.indexOf(pref)));
   let beats = new Map(), recent = [], warming = null; // phrase → [base64 PCM], for the current key, voice and model
@@ -107,8 +113,14 @@ export function createSpeaker({ emit, onProblem = () => {}, log = () => {}, Fish
   // credit, or too many requests): the next account check starts it again.
   function warm() {
     if (warming) return warming;
-    const k = key, vo = voice, mo = model, p = P;
-    const same = () => key === k && voice === vo && model === mo && P === p;
+    const p = P, vo = voice, mo = model, poolRef = keyPool, exp = explicitKey;
+    const k = fallbackKey(p);
+    if (!k) return;
+    const same = () => {
+      if (voice !== vo || model !== mo || P !== p) return false;
+      if (usePool(p)) return keyPool === poolRef && !explicitKey && keyPool?.hasAny();
+      return key === k && explicitKey === exp;
+    };
     const name = `${p.id}.${vo}.${mo}`.replace(/[^\w.-]/g, '_');
     const mine = warming = (async () => {
       if (p.warmDelay) await new Promise((r) => { setTimeout(r, p.warmDelay).unref?.(); });
@@ -120,9 +132,10 @@ export function createSpeaker({ emit, onProblem = () => {}, log = () => {}, Fish
       for (const phrase of beatPhrases) {
         if (!same() || failed >= 3) break;
         if (beats.has(phrase) || bundled(vo, mo)?.has(phrase)) continue; // kept, or shipped with the app
+        const attemptKey = usePool(p) ? (keyPool.nextAvailable()?.key ?? k) : k;
         const chunks = await new Promise((done) => {
           const got = [];
-          const v = new p.Voice({ key: k, voice: vo, model: mo, onAudio: (pcm) => got.push(Buffer.from(pcm.buffer, pcm.byteOffset, pcm.byteLength)), onEnd: () => done(got), onError: () => done(null) }).open();
+          const v = new p.Voice({ key: attemptKey, voice: vo, model: mo, ...geminiOpts(p), onAudio: (pcm) => got.push(Buffer.from(pcm.buffer, pcm.byteOffset, pcm.byteLength)), onEnd: () => done(got), onError: () => done(null) }).open();
           v.say(phrase); v.end();
         });
         if (!chunks?.length) { failed++; continue; }
@@ -133,17 +146,19 @@ export function createSpeaker({ emit, onProblem = () => {}, log = () => {}, Fish
     })().finally(() => {
       if (warming !== mine) return; // the service was changed: its own key starts this again
       warming = null;
-      if (key && !same()) warm(); // the key, voice or model changed meanwhile: make the new one's
+      if ((key || (usePool() && keyPool?.hasAny())) && !same()) warm(); // the key, voice or model changed meanwhile: make the new one's
     });
     return mine;
   }
 
   // Returns the account check: { ok, credit } or { ok: false, reason: 'key' | 'network' }.
   async function check() {
-    if (!key) return { ok: false, reason: 'key' };
-    if (checking) return checking;
     const p = P;
-    const mine = checking = p.account(key).then((a) => {
+    const k = fallbackKey(p);
+    if (!k) return { ok: false, reason: 'key' };
+    if (checking) return checking;
+    const opts = geminiOpts(p);
+    const mine = checking = p.account(k, ...(Object.keys(opts).length ? [opts] : [])).then((a) => {
       if (P !== p) return a; // the service was changed while this was out: its answer is about the old one
       // No credit: the free tier. Credit again: back to the best model, else keep the paid one that worked.
       if (a.ok) model = a.credit != null && a.credit <= 0.01 && p.freeModel ? p.freeModel : model === p.freeModel ? pref : model;
@@ -254,15 +269,17 @@ export function createSpeaker({ emit, onProblem = () => {}, log = () => {}, Fish
   function prewarm() {
     // VoiceStudio: its engine is woken with a throwaway word when the last request is old enough (and no reply runs).
     if (localOn) { if (!current && now() - lastReq > studioQuietMs) ping(); return; }
-    if (!key || P.id !== 'fish') return;
+    if (P.id !== 'fish') return;
+    const k = resolveKey();
+    if (!k) return;
     const w = prewarmed;
-    if (w && w.key === key && w.voice === voice && w.model === model && w.p === P && w.v.state !== 'done') return;
+    if (w && w.key === k && w.voice === voice && w.model === model && w.p === P && w.v.state !== 'done') return;
     dropPrewarm();
     try {
-      const v = new P.Voice({ key, voice, model, onAudio() {}, onEnd() {}, onError() {} }).open();
+      const v = new P.Voice({ key: k, voice, model, ...geminiOpts(), onAudio() {}, onEnd() {}, onError() {} }).open();
       const timer = setTimeout(dropPrewarm, prewarmMs);
       timer.unref?.();
-      prewarmed = { key, voice, model, p: P, v, timer };
+      prewarmed = { key: k, voice, model, p: P, v, timer };
     } catch (e) { log('speech_prewarm_error', { message: e.message }); }
   }
   function dropPrewarm() {
@@ -285,9 +302,10 @@ export function createSpeaker({ emit, onProblem = () => {}, log = () => {}, Fish
   /** A new reply's voice, its socket opening now. say(sentence) as they come, then end(). */
   function start() {
     if (localOn) return startLocal();
-    if (!key) return null;
+    const activeKey = resolveKey();
+    if (!activeKey) return null;
     stopAll();
-    const id = `s${++seq}`, said = [];
+    const id = `s${++seq}`, said = [], triedKeys = new Set([activeKey]);
     let ended = false, tries = 0, v = null, heard = false, done = false, beat = false, t0 = Date.now();
     // The face follows the voice: a sentence whose feeling differs from the last one's (speech.mjs cueFeel) is marked
     // with where it starts, in characters spoken so far (cues left out); the overlay times it by the audio played.
@@ -324,19 +342,43 @@ export function createSpeaker({ emit, onProblem = () => {}, log = () => {}, Fish
       emit({ kind: 'speech', id, end: true, ...(chars ? { chars } : {}) });
       if (current === me) current = null;
     };
-    const connect = (m) => {
+    const connect = (m, attemptKey = activeKey) => {
       tries++;
+      let keyMarked = false;
+      const markOk = () => {
+        if (keyMarked || !usePool()) return;
+        keyMarked = true;
+        keyPool.markSuccess(attemptKey);
+      };
       const cbs = {
         onAudio: (pcm) => {
           if (done) return;
-          if (!heard) { heard = true; if (m !== model) model = m; log('speech_first_audio', { id, model: m, ms: Date.now() - t0 }); }
+          if (!heard) { heard = true; if (m !== model) model = m; markOk(); log('speech_first_audio', { id, model: m, ms: Date.now() - t0 }); }
           emit({ kind: 'speech', id, rate: P.play ?? P.rate, pcm: Buffer.from(pcm.buffer, pcm.byteOffset, pcm.byteLength).toString('base64') });
         },
-        onEnd: () => finish(true),
+        onEnd: () => { if (!done) markOk(); finish(true); },
         onError: async (err) => {
           if (done) return;
           log('speech_error', { id, model: m, heard: err.heard, message: err.message });
           if (!err.heard && !heard) {
+            if (usePool() && (isRetryableGeminiError(err) || isInvalidGeminiKeyError(err))) {
+              const invalid = isInvalidGeminiKeyError(err);
+              keyPool.markFailure(attemptKey, { reason: String(err?.message ?? ''), permanent: invalid });
+              let nextKey = null;
+              const limit = Math.max(1, keyPool.status().count);
+              for (let i = 0; i < limit; i++) {
+                const cand = keyPool.nextAvailable()?.key ?? null;
+                if (!cand) break;
+                if (!triedKeys.has(cand)) { nextKey = cand; break; }
+              }
+              if (nextKey) {
+                triedKeys.add(nextKey);
+                connect(m, nextKey);
+                for (const s of said) v.say(s);
+                if (ended) v.end();
+                return;
+              }
+            }
             // Is it the key? Asked whether or not there's another model to try (Gemini has just the one).
             const a = await check();
             if (done) return;
@@ -345,7 +387,7 @@ export function createSpeaker({ emit, onProblem = () => {}, log = () => {}, Fish
               // Retry: the free tier when there's no credit, else the next model down (the free one again once at the bottom).
               const c = chain();
               const next = a.ok && P.freeModel && model === P.freeModel ? P.freeModel : c[Math.min(c.indexOf(m) + 1, c.length - 1)];
-              connect(next);
+              connect(next, attemptKey);
               for (const s of said) v.say(s);
               if (ended) v.end();
               return;
@@ -358,50 +400,74 @@ export function createSpeaker({ emit, onProblem = () => {}, log = () => {}, Fish
       // The first try takes the socket opened ahead of the reply, if it's still the one this reply needs.
       const warm = tries === 1 ? takePrewarm(m) : null;
       if (warm?.rebind(cbs)) v = warm;
-      else { warm?.abort?.(); v = new P.Voice({ key, voice, model: m, ...cbs }).open(); }
+      else { warm?.abort?.(); v = new P.Voice({ key: attemptKey, voice, model: m, ...geminiOpts(), ...cbs }).open(); }
     };
     log('speech_start', { id, model });
-    connect(model);
+    connect(model, activeKey);
     current = me;
     return me;
   }
 
   return {
-    setKey(k) { if (localOn) return; if ((k || null) !== key) { beats = new Map(); dropPrewarm(); if (!k) stopAll(); } key = k || null; if (key) check(); },
+    setKey(k) {
+      if (localOn) return;
+      const next = k || null;
+      if (next !== key || (next && !explicitKey)) { beats = new Map(); dropPrewarm(); if (!next && !(P.id === 'gemini' && keyPool?.hasAny())) stopAll(); }
+      key = next;
+      explicitKey = !!next;
+      if (key) check();
+    },
+    setBaseUrl(url) {
+      const next = typeof url === 'string' && url.trim() ? url.trim().replace(/\/+$/, '') : null;
+      baseUrl = next;
+    },
+    setKeyPool(pool) {
+      const next = pool || null;
+      const sig = next?.exportKeys?.().join('\0') ?? '';
+      if (next !== keyPool || sig !== poolSig) {
+        beats = new Map();
+        dropPrewarm();
+        if (P.id === 'gemini' && !localOn && !next?.hasAny() && !key) stopAll();
+      }
+      keyPool = next;
+      poolSig = sig;
+      explicitKey = false;
+    },
     // The user's pick. Beats are remade in it; with no credit it stays on the free tier until there is some.
     setModel(m) {
       if (!P.models.includes(m) || m === P.freeModel || m === pref) return;
       pref = m; beats = new Map();
       if (model !== P.freeModel) model = m;
-      if (key) warm();
+      if (key || (usePool() && keyPool?.hasAny())) warm();
     },
     get pick() { return pref; },
     // One short line spoken with the key, voice and model now set, its audio thrown away: the account check only says
     // the key is real, not that the service will speak with it (Gemini refuses some regions; free allowances run out).
     // { ok: true } or { ok: false, status, message }.
     probe(text = 'Hi.') {
-      if (localOn || !key) return Promise.resolve(localOn ? { ok: true } : { ok: false, status: null, message: 'no key' });
+      const k = fallbackKey();
+      if (localOn || !k) return Promise.resolve(localOn ? { ok: true } : { ok: false, status: null, message: 'no key' });
       return new Promise((done) => {
-        const v = new P.Voice({ key, voice, model, onAudio: () => { v.abort(); done({ ok: true }); }, onEnd: () => done({ ok: true }), onError: (e) => done({ ok: false, status: e.status ?? null, message: e.message }) }).open();
+        const v = new P.Voice({ key: k, voice, model, ...geminiOpts(), onAudio: () => { v.abort(); done({ ok: true }); }, onEnd: () => done({ ok: true }), onError: (e) => done({ ok: false, status: e.status ?? null, message: e.message }) }).open();
         v.say(text); v.end();
       });
     },
-    setVoice(v) { if ((v || P.defaultVoice) !== voice) beats = new Map(); voice = v || P.defaultVoice; if (key) warm(); },
+    setVoice(v) { if ((v || P.defaultVoice) !== voice) beats = new Map(); voice = v || P.defaultVoice; if (key || (usePool() && keyPool?.hasAny())) warm(); },
     // Fish Audio, Gemini or VoiceStudio. Starts clean: the key, voice and model are the old service's, so set them again after.
     setProvider(id) {
       const p = all[id];
       dropPrewarm(); // a socket opened for the old service is never used for the new one
       if (id === 'voicestudio') {
         if (localOn) return;
-        if (key) stopAll();
-        localOn = true; key = null; checking = null; warming = null; beats = new Map();
+        if (key || (P.id === 'gemini' && keyPool?.hasAny())) stopAll();
+        localOn = true; key = null; explicitKey = false; checking = null; warming = null; beats = new Map();
         checkLocal();
         return;
       }
       if (!p || (p === P && !localOn)) return;
       stopWarm();
-      if (key || localOn) stopAll(); // nothing can be playing without a key or VoiceStudio (and nothing is sent when the app is just starting)
-      localOn = false; P = p; key = null; checking = null; warming = null; beats = new Map();
+      if (key || localOn || (P.id === 'gemini' && keyPool?.hasAny())) stopAll(); // nothing can be playing without a key or VoiceStudio (and nothing is sent when the app is just starting)
+      localOn = false; P = p; key = null; explicitKey = false; checking = null; warming = null; beats = new Map();
       voice = p.defaultVoice; pref = p.pick ?? p.models[0]; model = pref;
     },
     get provider() { return localOn ? 'voicestudio' : P.id; },
@@ -418,7 +484,7 @@ export function createSpeaker({ emit, onProblem = () => {}, log = () => {}, Fish
     checkLocal,
     get ready() { return beats.size + beatPhrases.filter((p) => !beats.has(p) && shipped()?.has(p)).length; },
     get model() { return model; },
-    get on() { return localOn || !!key; },
+    get on() { return localOn || (usePool() ? keyPool.hasAny() : !!key); },
     check,
     start,
     prewarm,

@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { createLive } from '../live.mjs';
+import { createLive, reasonFor } from '../live.mjs';
 
 // A fake Gemini Live transport: connect() records what it was asked for and hands back a session the test drives.
 // Its shape is the SDK's: connect({model, config, callbacks}) → {sendRealtimeInput, sendClientContent, sendToolResponse, close}.
@@ -273,6 +273,114 @@ const audio = (data) => ({ serverContent: { modelTurn: { parts: [{ inlineData: {
   assert.equal(errs.length, 1);
   assert.equal(errs[0].reason, 'key');
   assert.match(errs[0].message, /403/);
+}
+
+{ // reasonFor classifies 429 and too many requests as quota.
+  assert.equal(reasonFor('Unexpected server response: 429'), 'quota');
+  assert.equal(reasonFor('Live connection failed before setup completed: Unexpected server response: 429'), 'quota');
+  assert.equal(reasonFor('too many requests'), 'quota');
+}
+
+{ // onKeySuccess fires once per connection on the first server message, not on socket open alone.
+  const t = fakeTransport();
+  const successes = [], out = [];
+  const live = createLive({
+    connect: t.connect,
+    emit: (e) => out.push(e),
+    key: () => 'k1',
+    model: 'm',
+    voice: 'v',
+    systemInstruction: '',
+    onKeySuccess: (k) => successes.push(k),
+  });
+  await live.start();
+  assert.deepEqual(successes, [], 'not fired on open alone');
+  t.calls[0].server({ serverContent: { inputTranscription: { text: 'Hi' } } });
+  t.calls[0].server(audio('AQID'));
+  assert.deepEqual(successes, ['k1'], 'fired once on first server message');
+  live.stop();
+}
+
+{ // Key rotation on open() 429 failure and onClose quota/key drop: clears stale resumption handle, bounds retries, emits error once exhausted.
+  const usedKeys = [], failures = [], successes = [], out = [];
+  const poolKeys = ['k1', 'k2', 'k3'];
+  let idx = 0;
+  const pickKey = () => poolKeys[idx++] ?? null;
+  const connect = async (params) => {
+    const k = lastRequestedKey;
+    usedKeys.push({ k, handle: params.config.sessionResumption.handle ?? null });
+    if (usedKeys.length === 1) {
+      throw new Error('Live connection failed before setup completed: Unexpected server response: 429');
+    }
+    const s = {
+      params, closed: false,
+      sendRealtimeInput: () => {},
+      sendClientContent: () => {},
+      sendToolResponse: () => {},
+      close: () => { s.closed = true; },
+      server: (msg) => params.callbacks.onmessage(msg),
+      drop: (code = 1011, reason = '') => params.callbacks.onclose?.({ code, reason }),
+    };
+    sessions.push(s);
+    return s;
+  };
+  let lastRequestedKey = null;
+  const sessions = [];
+  const live = createLive({
+    connect: (params) => connect(params),
+    emit: (e) => out.push(e),
+    key: () => { lastRequestedKey = pickKey(); return lastRequestedKey; },
+    model: 'm',
+    voice: 'v',
+    systemInstruction: '',
+    onKeySuccess: (k) => successes.push(k),
+    onKeyFailure: (k, info) => failures.push({ k, ...info }),
+  });
+  await live.start();
+  assert.equal(live.state, 'listening');
+  assert.deepEqual(usedKeys.map((u) => u.k), ['k1', 'k2']);
+  assert.deepEqual(failures, [{ k: 'k1', reason: 'quota', message: 'Live connection failed before setup completed: Unexpected server response: 429' }]);
+  assert.ok(!out.some((e) => e.type === 'error'), 'no error emitted while rotating');
+
+  // Establish a resumption handle on k2, then fail k2 via onClose with API key error -> rotates to k3 with handle cleared.
+  sessions[0].server({ sessionResumptionUpdate: { newHandle: 'stale-h2', resumable: true } });
+  assert.deepEqual(successes, ['k2']);
+  sessions[0].drop(1007, 'API key not valid');
+  await tick();
+  assert.deepEqual(usedKeys.map((u) => u.k), ['k1', 'k2', 'k3']);
+  assert.equal(usedKeys[2].handle, null, 'stale resumption handle cleared on key rotation');
+  assert.deepEqual(failures[1], { k: 'k2', reason: 'key', message: 'API key not valid' });
+
+  // Exhaust remaining keys: onClose quota emits error cleanly once no untried key remains.
+  sessions[1].drop(1011, 'You exceeded your current quota');
+  await tick();
+  assert.equal(failures.length, 3);
+  assert.equal(failures[2].k, 'k3');
+  assert.equal(failures[2].reason, 'quota');
+  const errs = out.filter((e) => e.type === 'error');
+  assert.equal(errs.length, 1);
+  assert.equal(errs[0].reason, 'quota');
+  assert.equal(live.state, 'closed');
+}
+
+{ // Max rotation bound: stops after triedKeys reaches 10 even if key function keeps returning fresh keys.
+  let n = 0;
+  const failures = [], out = [];
+  const live = createLive({
+    connect: async () => { throw new Error('Unexpected server response: 429'); },
+    emit: (e) => out.push(e),
+    key: () => `k${++n}`,
+    model: 'm',
+    voice: 'v',
+    systemInstruction: '',
+    onKeyFailure: (k, info) => failures.push({ k, ...info }),
+  });
+  await live.start();
+  assert.equal(failures.length, 10);
+  const errs = out.filter((e) => e.type === 'error');
+  assert.equal(errs.length, 1);
+  assert.equal(errs[0].reason, 'quota');
+  assert.equal(live.state, 'closed');
 }
 
 console.log('live ok');

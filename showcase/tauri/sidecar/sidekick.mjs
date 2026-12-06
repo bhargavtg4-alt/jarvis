@@ -72,6 +72,7 @@ import { guardTools } from './loopguard.mjs';
 import { deleteSkill, listSkills, readSkill, saveSkill, setExtraSkillsDir, skillIndex } from './skills.mjs';
 import { accountNames, brainLayout, brainName, checkForm, checkSecondBrain, createBrain, desktopBrainDir, KEYS as BRAIN_KEYS, layoutFound, makeDesktopBrain, migrateBrain, resolveBrain, secondBrainBlock } from './secondbrain.mjs';
 import { getJob, jobBrief, jobsText, listJobs, markRun, nextJobDue, removeJob, takeDueJobs, updateJob } from './jobs.mjs';
+import { POOL_SECRET, createKeyPool, isInvalidGeminiKeyError, isRetryableGeminiError, loadPoolKeys, savePoolKeys, validGeminiBaseUrl } from './keypool.mjs';
 import { z } from 'zod';
 
 console.log = console.info = (...a) => console.error(...a);
@@ -153,6 +154,7 @@ const DEFAULTS = {
   fishModel: FISH_CHOICES[0].id, // Drama 3 (most expressive) or S2.1 Pro (natural pace, cheaper)
   geminiVoices: {}, // look → the Gemini voice it speaks in, where picked in the setup guide or the panel (else GEMINI_LOOK_VOICES)
   geminiModel: GEMINI_MODEL, // Flash Lite (quick, cheaper) or Flash (studio quality)
+  geminiBaseUrl: '', // optional custom base URL for Gemini REST calls
 };
 const LINUX = process.platform === 'linux';
 // Linux: "x11" or "wayland" (the app says which). Wayland keeps apps from seeing the pointer over other apps and
@@ -210,6 +212,7 @@ let shellInfo = null; // resolves the shell's reply to it: screens, tray, panel,
 {
   const saved = readJson(CONFIG_PATH, { backup: true }); // an unreadable file is set aside, never overwritten
   if (saved && typeof saved === 'object' && !Array.isArray(saved)) config = { ...DEFAULTS, ...saved };
+  config.geminiBaseUrl = validGeminiBaseUrl(config.geminiBaseUrl) || '';
   // A look that's gone (the old blob or the anime girl) is JARVIS now.
   if (!LOOKS.some(([id]) => id === config.look)) config.look = DEFAULT_LOOK;
   // Before voices were per look: the one picked becomes the current look's.
@@ -285,6 +288,56 @@ const speech = createSpeaker({
     say(voiceProblemText(what, tts().name), 'concerned');
   },
 });
+const GEMINI_AUTH_KEY = apiKeyStorageKeys('gemini')[0] ?? 'gemini-api';
+const geminiPool = createKeyPool({ keys: [] });
+let syncPoolChain = Promise.resolve();
+function syncGeminiPool(opts = {}) {
+  const next = syncPoolChain.then(() => syncGeminiPoolNow(opts), () => syncGeminiPoolNow(opts));
+  syncPoolChain = next.catch(() => {});
+  return next;
+}
+async function syncGeminiPoolNow({ persist = false, extraKeys = [], removeKeys = [] } = {}) {
+  const removeSet = new Set(removeKeys.map((k) => (typeof k === 'string' ? k.trim() : '')).filter(Boolean));
+  let poolKeys = [], poolReadOk = true;
+  if (!LINUX || config.geminiPoolSaved || persist || extraKeys.length) {
+    try { poolKeys = await loadPoolKeys(secrets); }
+    catch { poolReadOk = false; poolKeys = []; }
+  }
+  const authKey = await brainGeminiKey();
+  const ttsKey = LINUX && !config.geminiKeySaved ? null : await secrets.get(TTS.gemini.secret).catch(() => null);
+  const merged = [];
+  const seen = new Set();
+  for (const raw of [...poolKeys, authKey, ttsKey, ...extraKeys]) {
+    const k = typeof raw === 'string' ? raw.trim() : '';
+    if (!k || removeSet.has(k) || seen.has(k)) continue;
+    seen.add(k);
+    merged.push(k);
+  }
+  geminiPool.setKeys(merged);
+  const shouldPersist = persist || (poolReadOk && merged.length > poolKeys.length);
+  if (shouldPersist && secrets.kind !== 'none') {
+    try {
+      await savePoolKeys(secrets, merged);
+      const nextSaved = merged.length > 0;
+      if (!!config.geminiPoolSaved !== nextSaved) {
+        config.geminiPoolSaved = nextSaved;
+        saveConfig();
+      }
+    } catch (e) {
+      console.error('gemini pool save', e?.message ?? e);
+    }
+  }
+  if (merged.length > 0 && !authKey) {
+    await auth.setCredentials(GEMINI_AUTH_KEY, { accessToken: merged[0], refreshToken: '', expiresAt: Date.now() + 100 * 365 * 864e5 }).catch(() => {});
+    await refreshAuth();
+  }
+  ttsKeys.gemini = ttsKey ? 'own' : authKey ? 'shared' : geminiPool.hasAny() ? 'own' : false;
+  if (tts().id === 'gemini') {
+    speech.setBaseUrl?.(validGeminiBaseUrl(config.geminiBaseUrl) || null);
+    speech.setKeyPool?.(geminiPool.hasAny() ? geminiPool : null);
+  }
+  return merged;
+}
 // The Gemini voice speaks with the AI's Gemini key unless it has one of its own: after that key is added, changed or
 // removed on the Model page, the voice follows.
 async function syncGeminiVoiceKey() {
@@ -304,8 +357,21 @@ function aimSpeaker(id) {
 async function useTts(id, key) {
   aimSpeaker(id);
   if (TTS[id]?.local) return;
+  if (id === 'gemini' && key === undefined && geminiPool.hasAny()) {
+    if (speech.provider === 'gemini') {
+      speech.setBaseUrl?.(validGeminiBaseUrl(config.geminiBaseUrl) || null);
+      speech.setKeyPool?.(geminiPool);
+    }
+    return;
+  }
   if (key === undefined) [key, ttsKeys[id]] = await voiceKey(id).catch(() => [null, false]);
-  if (speech.provider === id) speech.setKey(key);
+  if (speech.provider === id) {
+    if (id === 'gemini') {
+      speech.setBaseUrl?.(validGeminiBaseUrl(config.geminiBaseUrl) || null);
+      if (key === undefined || !key) speech.setKeyPool?.(null);
+    }
+    speech.setKey(key);
+  }
 }
 aimSpeaker(tts().id);
 // Read once, and again later if the keychain couldn't be read yet (locked at login, or its prompt unanswered): before,
@@ -315,9 +381,12 @@ const voiceKeysLoaded = retryLoad(async () => {
     if (t.local) continue;
     const [k, kind] = await voiceKey(t.id); // throws while the keychain can't be read, and is tried again later
     ttsKeys[t.id] = kind;
-    if (k && t === tts() && !speech.on) speech.setKey(k);
+    if (t.id !== 'gemini' && k && t === tts() && !speech.on) speech.setKey(k);
   }
+  await syncGeminiPool();
+  ensureModel();
   menu();
+  panel();
 }, { onError: (e) => console.error('voice key', e.message) });
 
 // ---------- shortcuts ----------
@@ -644,6 +713,7 @@ function routeForTurn(text) {
   const was = getModel(prev.split(':').slice(1).join(':'))?.name ?? prev;
   // Why the model they hoped for isn't answering: its limit, or it can't be used (sign-in, key, reach, not on the account).
   const because = (kind, from, untilText) => (isQuota(kind) ? { reason: 'limit', from, untilText } : { reason: 'unavailable', from, untilText, because: becauseOf(kind) });
+  if (retryInfo?.keyRotate) return null;
   if (retryInfo) return because(retryInfo.kind, retryInfo.from, retryInfo.untilText);
   if (skipped.length && pick.spec !== prev) {
     const sk = skipped[0], info = limits.infoFor(sk);
@@ -663,7 +733,29 @@ function noteTool(name) {
   if (routed) armRestore();
 }
 // Which of the provider's stored credentials this model uses (gemini-api, kimi-code, the ChatGPT plan before an OpenAI key…).
-const credsFor = (provider = config.provider, model = config.model) => auth.resolveCredentials(provider, { storageKeys: getAuthStorageKeys(provider, model) });
+async function credsFor(provider = config.provider, model = config.model, { peek = false } = {}) {
+  let c;
+  try {
+    c = await auth.resolveCredentials(provider, { storageKeys: getAuthStorageKeys(provider, model) });
+  } catch (err) {
+    if (provider === 'gemini' && geminiPool.hasAny()) c = {};
+    else throw err;
+  }
+  if (provider !== 'gemini') return c;
+  const customBase = validGeminiBaseUrl(config.geminiBaseUrl) || c?.baseUrl;
+  let k = c?.accessToken;
+  if (geminiPool.hasAny()) {
+    k = peek ? (geminiPool.exportKeys()[0] ?? c?.accessToken) : (geminiPool.nextAvailable()?.key ?? null);
+    if (!peek && !k) {
+      const soonest = geminiPool.soonestAvailableAt();
+      const err = new Error('All Gemini API keys in the pool are temporarily cooling down (429).');
+      err.status = 429;
+      err.retryAfter = soonest ? Math.max(1, Math.ceil((soonest - Date.now()) / 1000)) : 5;
+      throw err;
+    }
+  }
+  return { ...(c ?? {}), accessToken: k, ...(customBase ? { baseUrl: customBase } : {}) };
+}
 
 const userName = (() => {
   try {
@@ -1003,7 +1095,7 @@ async function agentModel(override) {
   }
   if (!use) throw failure ?? new Error(`No AI model is ready for an agent. Tell ${userName} to check the Model page in ${PANEL}.`);
   const provider = use.provider, model = use.model;
-  const m = getModel(model), c = cc ? {} : await credsFor(provider, model).catch(() => ({}));
+  const m = getModel(model), c = cc ? {} : await credsFor(provider, model, { peek: true }).catch(() => ({}));
   return {
     provider, model, route: cc ? 'claude-code' : 'api', cc: cc ?? undefined,
     thinking: thinkingFor(slot, provider, model),
@@ -1064,12 +1156,13 @@ function makeAgent(cc) {
     // No native search: the web_search tool works on every provider, and its results don't fill the context.
     resolveCredentials: async () => {
       const c = await credsFor();
+      if (config.provider === 'gemini') activeTurnGeminiKey = c?.accessToken || null;
       return { apiKey: c.accessToken, ...(c.accountId !== undefined ? { accountId: c.accountId } : {}) };
     },
-    baseUrl: credsBaseUrl,
+    baseUrl: config.provider === 'gemini' ? (validGeminiBaseUrl(config.geminiBaseUrl) || credsBaseUrl) : credsBaseUrl,
   });
 }
-let credsBaseUrl;
+let credsBaseUrl, activeTurnGeminiKey = null;
 
 // One run at a time: a new request waits for (or interrupts) the current one. Folding waits until none is left.
 let queued = 0;
@@ -1392,7 +1485,7 @@ async function readyAgent() {
   try { cc = await claudeCodeRoute(); } catch (e) { return aloud(problem('reply', e, { who: PROVIDER_LABELS[config.provider] })); }
   if (agent && agentRoute !== (cc ? 'claude-code' : 'api')) agent = null; // signed in or out of Claude meanwhile
   if (!agent) {
-    try { const c = await credsFor(); credsBaseUrl = c.baseUrl; credsAccountId = c.accountId; } catch { credsBaseUrl = undefined; credsAccountId = undefined; }
+    try { const c = await credsFor(config.provider, config.model, { peek: true }); credsBaseUrl = c.baseUrl; credsAccountId = c.accountId; } catch { credsBaseUrl = undefined; credsAccountId = undefined; }
     makeAgent(cc);
   }
   return null;
@@ -1438,11 +1531,26 @@ const stir = desk.stir;
 // Live mode (livecall.mjs): a tap of the talk chord opens a Gemini Live call with this same prompt and these same
 // tools; Classic never makes one. The key is the Gemini voice key (or the Model page's Gemini key).
 const liveSystem = () => { const l = livePrompt('', { live: true }); return `${system()}\n\n${l.turn}\n${l.memory}`; };
+const makeLiveBrain = async (emit) => {
+  const [fallbackKey] = await voiceKey('gemini').catch(() => [null]);
+  return createLiveBrain({
+    emit,
+    key: () => (geminiPool.hasAny() ? (geminiPool.nextAvailable()?.key ?? null) : fallbackKey),
+    onKeySuccess: (k) => { if (k && geminiPool.hasAny()) geminiPool.markSuccess(k); },
+    onKeyFailure: (k, info) => {
+      if (k && geminiPool.hasAny()) {
+        geminiPool.markFailure(k, { reason: String(info?.message ?? info?.reason ?? ''), permanent: info?.reason === 'key' });
+        logLine('gemini_live_key_backoff', { reason: info?.reason ?? 'error' });
+        panel();
+      }
+    },
+    model: config.liveModel || DEFAULT_LIVE_MODEL,
+    voice: liveVoiceOf(config, geminiVoice()), tools, system: liveSystem,
+    speechLang: speechLangId,
+  });
+};
 const liveCall = createLiveCall({
-  makeBrain: async (emit) => {
-    const [key] = await voiceKey('gemini').catch(() => [null]);
-    return createLiveBrain({ emit, key, model: config.liveModel || DEFAULT_LIVE_MODEL, voice: liveVoiceOf(config, geminiVoice()), tools, system: liveSystem, speechLang: speechLangId });
-  },
+  makeBrain: makeLiveBrain,
   ui, send, ask, anim: (name) => anim(name),
   toClassic: () => switchVoiceMode('classic'),
   hangUpHint: () => (HOTKEYS_OK ? `tap ${talkWords()} or Esc to hang up` : ''),
@@ -1487,6 +1595,7 @@ async function prompt(text, image = null, note = '', byVoice = false, news = nul
   if (voice && intro) guideVoices.add(voice.id);
   const spoken = voice && new SpeechText((t) => voice.say(t), speech.localOpts?.());
   let stalled = false, watch = null, learnAfter = false;
+  activeTurnGeminiKey = null;
   try {
     // Voice: a short first line before a tool ("On it, checking Paris.") is a beat: it's spoken, but not
     // shown, so the card or bubble starts with the answer. It shows after all if no tool follows.
@@ -1623,6 +1732,9 @@ async function prompt(text, image = null, note = '', byVoice = false, news = nul
     const held = cues?.flush(); if (held) showText(held);
     releaseBeat(false);
     // Stop from the menu ends the stream quietly; an interruption by a new request (quiet) doesn't count.
+    if (!stalled && !controller.signal.aborted && config.provider === 'gemini' && activeTurnGeminiKey && geminiPool.hasAny()) {
+      geminiPool.markSuccess(activeTurnGeminiKey);
+    }
     if (controller.signal.aborted && !quiet) lastFailed = true;
     if (controller.signal.aborted) voice?.abort(); else { spoken?.flush(); voice?.end(); }
     trail.end();
@@ -1639,9 +1751,22 @@ async function prompt(text, image = null, note = '', byVoice = false, news = nul
     lastFailed = true;
     hatchOff();
     if (controller.signal.aborted) voice?.abort(); else { spoken?.flush(); voice?.end(); }
+    if (config.provider === 'gemini' && !controller.signal.aborted && !stalled && (isRetryableGeminiError(err) || isInvalidGeminiKeyError(err))) {
+      if (activeTurnGeminiKey && geminiPool.hasAny()) {
+        const invalid = isInvalidGeminiKeyError(err);
+        geminiPool.markFailure(activeTurnGeminiKey, { reason: String(err?.message ?? ''), permanent: invalid });
+        logLine('gemini_key_backoff', { invalid });
+        panel();
+      }
+      const keyRotateCount = retrying?.keyCount ?? 0;
+      const nextAvail = geminiPool.availableCount() > 0;
+      if (nextAvail && keyRotateCount < Math.max(1, geminiPool.status().count)) {
+        retryNext = { text, image, note, byVoice, listenAfter, news, info: { text, keyRotate: true, keyCount: keyRotateCount + 1, count: retryCount } };
+      }
+    }
     // A usage limit: note when it resets, and carry the request on with the next model that's free. The next model
     // opens its reply by saying so (the handoff note), so they're told in its own voice.
-    const lim = controller.signal.aborted || stalled || config.provider === 'local' || !(config.hybrid || config.backups) ? null : limitFrom(err);
+    const lim = retryNext || controller.signal.aborted || stalled || config.provider === 'local' || !(config.hybrid || config.backups) ? null : limitFrom(err);
     if (lim) {
       // A model that's gone from the account is skipped on its own; anything else takes its whole platform out for a while.
       limits.mark(lim.kind === 'missing' ? `${config.provider}:${config.model}` : config.provider, lim.until, lim.kind);
@@ -1659,7 +1784,7 @@ async function prompt(text, image = null, note = '', byVoice = false, news = nul
     }
   } finally {
     watch?.stop();
-    busy = false; turnVoice = null; turnImage = null;
+    busy = false; turnVoice = null; turnImage = null; activeTurnGeminiKey = null;
     stir(); saidCap = setTimeout(() => { saidPending = false; stir(); }, 90_000);
     // A tool cut off by Stop never reports back: end its tag too, or the Sidekick kept showing it ("looking at
     // CapCut") on every later request, with their own tags queued behind it.
@@ -1775,6 +1900,7 @@ async function apiKeyLogin(id, given) {
   if (!key?.trim()) return;
   const baseUrl = variant?.baseUrl ?? meta.apiKeyBaseUrl;
   await auth.setCredentials(variant?.key ?? provider, { accessToken: key.trim(), refreshToken: '', expiresAt: Date.now() + 100 * 365 * 864e5, ...(baseUrl ? { baseUrl } : {}) });
+  if (provider === 'gemini') await syncGeminiPool({ persist: true, extraKeys: [key.trim()] });
   await refreshAuth(); ensureModel(); agent = null;
   if (CATALOG_PROVIDERS.includes(provider)) refreshCatalogs(provider);
   // A Gemini key for the AI speaks too, unless the voice has a key of its own.
@@ -1789,6 +1915,7 @@ async function signOut(provider) {
   if (!MENU_PROVIDERS.includes(provider)) return;
   const label = PROVIDER_LABELS[provider] ?? provider;
   if (loggingIn === provider) cancelLogin();
+  const prevGeminiKey = provider === 'gemini' ? await brainGeminiKey() : null;
   try {
     if (provider === 'local') { for (const x of servers()) { await auth.removeLocalEndpoint(x.id); forgetLocal(x.id); } local.status.clear(); }
     else {
@@ -1802,6 +1929,10 @@ async function signOut(provider) {
     console.error('sign out', e);
     const text = `I couldn't remove ${label}. Try again in a moment.`;
     say(text, 'concerned'); return panelNote(text, true);
+  }
+  if (provider === 'gemini') {
+    const ttsKey = LINUX && !config.geminiKeySaved ? null : await secrets.get(TTS.gemini.secret).catch(() => null);
+    await syncGeminiPool({ persist: true, removeKeys: prevGeminiKey && prevGeminiKey !== ttsKey ? [prevGeminiKey] : [] });
   }
   await refreshAuth();
   if (provider === 'gemini') await syncGeminiVoiceKey();
@@ -1910,15 +2041,21 @@ function setGeminiVoice(v) {
 async function removeVoiceKey(id = tts().id) {
   const t = TTS[id];
   if (!t) return;
+  const prevKey = id === 'gemini' ? (LINUX && !config.geminiKeySaved ? null : await secrets.get(t.secret).catch(() => null)) : null;
   try { await secrets.delete(t.secret); } catch { return say(`I couldn't remove the key${MAC ? ' from your Keychain' : LINUX ? ' from your keyring' : ''}. Try again in a moment.`, 'concerned'); }
   if (config[`${id}KeySaved`]) { config[`${id}KeySaved`] = false; saveConfig(); }
   ttsKeys[id] = false;
+  if (id === 'gemini') {
+    const authKey = await brainGeminiKey();
+    await syncGeminiPool({ persist: true, removeKeys: prevKey && prevKey !== authKey ? [prevKey] : [] });
+    await refreshAuth();
+  }
   const used = t === tts();
   if (used) { speech.stop(); await useTts(id); } // Gemini falls back to the AI's Gemini key, if there is one
   else ttsKeys[id] = (await voiceKey(id).catch(() => [null, false]))[1];
   if (used && !speech.on && config.replies === 'voice') { config.replies = 'text'; saveConfig(); agentStale = true; }
   menu();
-  say(`${t.name} key removed.${ttsKeys[id] === 'shared' ? " I'll use the Gemini key from the Model page." : used ? ' Replies are text only.' : ''}`, 'happy');
+  say(`${t.name} key removed.${ttsKeys[id] === 'shared' ? " I'll use the Gemini key from the Model page." : used && !speech.on ? ' Replies are text only.' : ''}`, 'happy');
 }
 
 // A key for Fish Audio or Gemini: checked, saved, and that service is then the one that speaks.
@@ -1954,6 +2091,11 @@ async function voiceKeyLogin({ provider = tts().id, thenVoice = false, given = n
   config.tts = t.id;
   if (thenVoice || config.replies !== 'voice') config.replies = 'voice';
   saveConfig(); agentStale = true;
+  if (t.id === 'gemini') {
+    await syncGeminiPool({ persist: true, extraKeys: [key] });
+    await refreshAuth();
+    ensureModel();
+  }
   menu(); if (onboarding) obState();
   voiceProblemAt = 0; // a new key's first failure is said straight away
   if (!tried.ok) return say(`${t.name} key saved, but it won't speak yet: ${voiceWhy(tried.message)}. Replies are text until it does.`, 'concerned');
@@ -2291,6 +2433,93 @@ function onSecondBrain(m) {
     return panelNote(`Made ${path.basename(r.locations.root)}: ${r.made.length} new${r.kept.length ? `, ${r.kept.length} kept as they were` : ''}. I work from it from now on.`);
   }
 }
+async function onGeminiPool(m) {
+  if (m.op === 'add') {
+    const k = typeof m.key === 'string' ? m.key.trim().slice(0, 512) : '';
+    if (!/^[\x21-\x7e]{8,512}$/.test(k)) {
+      send({ type: 'panel', msg: { kind: 'geminipool_error', error: 'Paste a valid Gemini API key.' } });
+      panelNote('Paste a valid Gemini API key.', true);
+      return;
+    }
+    const curPool = await loadPoolKeys(secrets).catch(() => []);
+    const nextKeys = [...new Set([...curPool, ...geminiPool.exportKeys(), k])];
+    try {
+      await savePoolKeys(secrets, nextKeys);
+    } catch (e) {
+      console.error('geminipool add', e?.message ?? e);
+      const p = problem('key', e, { store: KEY_STORE });
+      send({ type: 'panel', msg: { kind: 'geminipool_error', error: p.text, ...linked(p) } });
+      panelNote(p.text, true, p);
+      return;
+    }
+    config.geminiPoolSaved = true; saveConfig();
+    if (!(await brainGeminiKey())) {
+      await auth.setCredentials(GEMINI_AUTH_KEY, { accessToken: k, refreshToken: '', expiresAt: Date.now() + 100 * 365 * 864e5 });
+    }
+    await syncGeminiPool({ persist: true });
+    await refreshAuth();
+    ensureModel();
+    agent = null;
+    if (tts().id === 'gemini') await useTts('gemini');
+    menu(); panel();
+    panelNote('Gemini key added to pool.');
+    return;
+  }
+  if (m.op === 'remove') {
+    const statusKeys = geminiPool.status().keys;
+    const rawKeys = geminiPool.exportKeys();
+    let idx = -1;
+    if (typeof m.id === 'string' && m.id) idx = statusKeys.findIndex((x) => x.id === m.id);
+    if (idx < 0 && typeof m.preview === 'string' && m.preview) idx = statusKeys.findIndex((x) => x.preview === m.preview);
+    if (idx < 0 && Number.isInteger(m.index) && m.index >= 0 && m.index < rawKeys.length) idx = m.index;
+    if (idx < 0 || !rawKeys[idx]) return;
+    const removed = rawKeys[idx];
+    const nextKeys = rawKeys.filter((_, i) => i !== idx);
+    await savePoolKeys(secrets, nextKeys);
+    config.geminiPoolSaved = nextKeys.length > 0;
+    if ((await brainGeminiKey()) === removed) {
+      if (nextKeys[0]) await auth.setCredentials(GEMINI_AUTH_KEY, { accessToken: nextKeys[0], refreshToken: '', expiresAt: Date.now() + 100 * 365 * 864e5 });
+      else await auth.clearCredentials(GEMINI_AUTH_KEY);
+    }
+    const curTts = LINUX && !config.geminiKeySaved ? null : await secrets.get(TTS.gemini.secret).catch(() => null);
+    if (curTts === removed) {
+      if (nextKeys[0]) await secrets.set(TTS.gemini.secret, nextKeys[0]);
+      else {
+        await secrets.delete(TTS.gemini.secret).catch(() => {});
+        config.geminiKeySaved = false;
+      }
+    }
+    await syncGeminiPool({ persist: true, removeKeys: [removed] });
+    await refreshAuth();
+    if (config.provider === 'gemini' && !signedIn.get('gemini')) { config.provider = null; config.model = null; ensureModel(); }
+    saveConfig();
+    agent = null;
+    if (tts().id === 'gemini') await useTts('gemini');
+    menu(); panel();
+    panelNote('Gemini key removed from pool.');
+    return;
+  }
+  if (m.op === 'baseurl') {
+    const rawInput = typeof m.url === 'string' ? m.url : typeof m.baseUrl === 'string' ? m.baseUrl : '';
+    const raw = rawInput.trim().slice(0, 500);
+    if (raw === '') {
+      config.geminiBaseUrl = '';
+    } else {
+      const valid = validGeminiBaseUrl(raw);
+      if (!valid) {
+        send({ type: 'panel', msg: { kind: 'geminipool_error', error: 'Enter a valid http:// or https:// URL (or leave empty for default).' } });
+        panelNote('Enter a valid http:// or https:// URL.', true);
+        return;
+      }
+      config.geminiBaseUrl = valid;
+    }
+    saveConfig();
+    agent = null;
+    if (tts().id === 'gemini') speech.setBaseUrl?.(config.geminiBaseUrl || null);
+    menu(); panel();
+    panelNote(config.geminiBaseUrl ? `Gemini base URL set to ${config.geminiBaseUrl}.` : 'Gemini base URL reset to default.');
+  }
+}
 function panelState() {
   const current = getModel(config.model);
   const doing = activity.doing();
@@ -2346,6 +2575,7 @@ function panelState() {
     fishModel: config.fishModel, fishModels: FISH_CHOICES, fishFree: tts().id === 'fish' && speech.on && speech.model.endsWith('-free'),
     geminiVoice: geminiVoice(), geminiVoices: GEMINI_VOICES, geminiShared: ttsKeys.gemini === 'shared',
     geminiModel: config.geminiModel, geminiModels: GEMINI_CHOICES,
+    geminiPool: { ...geminiPool.status(), baseUrl: config.geminiBaseUrl || '' },
     studio: tts().local ? studioState() : null,
     voice: VOICE_OK ? {
       on: !!config.voice, lang: speechLangId(), langOnline: langInfo && langInfo.id === speechLangId() ? langInfo.online : null, studioSpeak: config.studioSpeak === 'full' || config.studioSpeak === 'medium' ? config.studioSpeak : 'short', keys: HOTKEYS_OK ? talkSymbols() : null, ready: voiceReady(), mac: MAC, mute: config.muteWhileTalking !== false, autoListen: !!config.autoListen, listenEvery: !!config.listenEvery, listenSecs: listenSecs(), listenChoices: LISTEN_SECS, snoozeListen: !!config.snoozeListen, wake: WAKE_OK, wakeWord: !!config.wakeWord, wakeName: wakeName(config),
@@ -3056,6 +3286,7 @@ createInterface({ input: process.stdin }).on('line', (line) => {
   else if (m.type === 'copy_bind' && Object.hasOwn(BIND, String(m.which))) shellCall({ type: 'clipboard', text: BIND[m.which] }).then((r) => send({ type: onboarding ? 'onboard' : 'panel', msg: { kind: 'copied', which: String(m.which), ok: !!r?.ok } }));
   // Copy details: the last error someone saw, with the version and OS, scrubbed (never other text).
   else if (m.type === 'secondbrain') onSecondBrain(m);
+  else if (m.type === 'geminipool') onGeminiPool(m).catch((e) => console.error('geminipool', e));
   else if (m.type === 'folderaccess') {
     const cur = { ...DEFAULT_FOLDER_ACCESS, ...(config.folderAccess && typeof config.folderAccess === 'object' ? config.folderAccess : {}), rules: Array.isArray(config.folderAccess?.rules) ? [...config.folderAccess.rules] : [] };
     if (m.op === 'toggle') {
@@ -3111,6 +3342,7 @@ let retired = (async () => {
 })();
 await retired;
 await refreshAuth();
+await syncGeminiPool();
 // Signed in with Claude, but this version's Claude Code isn't there yet (#101): fetched before the first request.
 if (oauthOn.get('anthropic')) claudeCode.start();
 // Before ensureModel, so a local model that's picked is still there (and an OpenRouter or OpenCode one).

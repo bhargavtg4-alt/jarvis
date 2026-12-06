@@ -575,6 +575,85 @@
     show(Number(range.value));
     return el('div', { className: 'effort' }, el('p', { className: 'sub', textContent: 'Effort' }), range, ticks, hintEl);
   }
+  function gpState() {
+    if (!ui.gp) ui.gp = { key: '', url: null, err: '' };
+    return ui.gp;
+  }
+  function geminiPoolGroup() {
+    const gp = gpState();
+    const pool = state.geminiPool ?? { count: 0, available: 0, baseUrl: '', keys: [] };
+    const keys = Array.isArray(pool.keys) ? pool.keys : [];
+    const count = typeof pool.count === 'number' ? pool.count : keys.length;
+    const available = typeof pool.available === 'number' ? pool.available : keys.filter((k) => k.available).length;
+    const desc = count > 0 ? `${available} of ${count} ready` : 'Add Gemini keys to rotate automatically on rate limits.';
+    const list = keys.length
+      ? el('ul', { className: 'list' }, keys.map((k) => {
+          const meta = k.available
+            ? `Ready · ${k.success ?? 0} ok · ${k.fail ?? 0} fail`
+            : `Cooldown ${k.availableInSec ?? 0}s (backoff ${k.backoffSec ?? 0}s) · ${k.success ?? 0} ok · ${k.fail ?? 0} fail`;
+          return el('li', { className: 'item' },
+            el('span', { className: k.available ? 'led on' : 'led', role: 'img', 'aria-label': k.available ? 'Ready' : 'Cooldown' }),
+            el('span', { className: 'text' },
+              k.preview || '',
+              el('small', { className: k.available ? null : 'late', textContent: meta }),
+              k.lastError ? el('small', { className: 'wrap late', textContent: k.lastError }) : null),
+            link('Remove', () => { gp.err = ''; send({ type: 'geminipool', op: 'remove', id: k.id }); },
+              { k: `gp-rm:${k.id}`, danger: true, aria: `Remove Gemini key ${k.preview || k.id}` }));
+        }))
+      : el('div', { className: 'setting' },
+          el('span', {}, 'No Gemini keys in pool',
+            el('small', { className: 'wrap', textContent: 'Keys added here or via Gemini provider/voice setup rotate on 429 rate limits.' })));
+    const keyInput = el('input', {
+      type: 'password', id: 'gp-key', 'data-k': 'gp-key', value: gp.key,
+      autocomplete: 'off', spellcheck: false, maxLength: 1000,
+      placeholder: 'Add Gemini API key (AIza…)', 'aria-label': 'Add Gemini API key',
+      on: {
+        input: (e) => { gp.key = e.target.value; gp.err = ''; },
+        keydown: (e) => { if (e.key === 'Enter') { e.preventDefault(); submitKey(); } },
+      },
+    });
+    const submitKey = () => {
+      const key = keyInput.value.trim();
+      if (!key) { keyInput.focus(); return; }
+      gp.err = '';
+      gp.key = '';
+      keyInput.value = '';
+      send({ type: 'geminipool', op: 'add', key });
+      render('gp-add');
+    };
+    const urlInput = el('input', {
+      type: 'text', id: 'gp-baseurl', 'data-k': 'gp-baseurl', value: gp.url ?? pool.baseUrl ?? '',
+      autocomplete: 'off', spellcheck: false, maxLength: 500,
+      placeholder: 'https://generativelanguage.googleapis.com/v1beta (optional)', 'aria-label': 'Custom Gemini base URL',
+      on: {
+        input: (e) => { gp.url = e.target.value; gp.err = ''; },
+        keydown: (e) => { if (e.key === 'Enter') { e.preventDefault(); saveUrl(); } },
+      },
+    });
+    const saveUrl = () => {
+      const url = urlInput.value.trim();
+      gp.err = '';
+      gp.url = null;
+      send({ type: 'geminipool', op: 'baseurl', url });
+      render('gp-url-save');
+    };
+    const clearUrl = () => {
+      gp.err = '';
+      gp.url = null;
+      send({ type: 'geminipool', op: 'baseurl', url: '' });
+      render('gp-url-save');
+    };
+    return group('Gemini key rotation', desc, count,
+      list,
+      el('div', { className: 'keyform' },
+        el('span', { className: 'px field' }, keyInput),
+        btn('Add key', submitKey, { k: 'gp-add', kind: 'primary' })),
+      el('div', { className: 'keyform' },
+        el('span', { className: 'px field' }, urlInput),
+        btn('Save URL', saveUrl, { k: 'gp-url-save' }),
+        pool.baseUrl ? link('Clear', clearUrl, { k: 'gp-url-clear', aria: 'Clear custom Gemini base URL' }) : null),
+      gp.err ? el('p', { className: 'why wrap late', role: 'alert', textContent: gp.err }) : null);
+  }
   function modelPage() {
     const on = state.providers.filter((p) => p.on);
     const model = state.model ? `${state.model.provider}:${state.model.id}` : '';
@@ -608,7 +687,8 @@
     return [head, tabPanel('model-panel', t, ...(t === 'hybrid' ? [hybrid] : t === 'crew' ? [crew] : t === 'backups' ? [backups] : [group(null, 'Which AI answers you.', null,
       select ?? el('p', { className: 'empty', textContent: 'Sign in on the Accounts tab first.' }),
       effortRow('default', model, true),
-      toggle('Lite mode', 'For small or local models. Fewer features.', state.lite, () => act('lite'), 'lite'))]))];
+      toggle('Lite mode', 'For small or local models. Fewer features.', state.lite, () => act('lite'), 'lite')),
+      geminiPoolGroup()]))];
   }
   // Hybrid models: a fast default for chatting, and the jobs that switch to a model picked here, then back. Shown once
   // an account is signed in. Each job's value is '' (the default model) or 'provider:modelId'.
@@ -1392,6 +1472,12 @@
       note(fa.err, true);
       if (tab === 'folderaccess') render();
     }
+    else if (m.kind === 'geminipool_error') {
+      const gp = gpState();
+      gp.err = m.error || 'Could not update Gemini key pool.';
+      note(gp.err, true);
+      if (tab === 'model') render();
+    }
     else if (m.kind === 'copied' && m.which === 'problem') note(m.ok ? 'Copied the error details. Paste them into your report.' : "Couldn't copy the error details. Try Save diagnostics.", !m.ok);
     else if (m.kind === 'copied') {
       if (!m.ok && state?.bind?.[m.which]) { ui.bindShown.add(m.which); render(`bind-${m.which}`); }
@@ -1480,6 +1566,15 @@
         { id: 'r2', path: '/Users/you/Documents/Reference', access: 'read', label: 'Reference docs' },
         { id: 'r3', path: '/Users/you/Projects/jarvis-sandbox/secrets', access: 'deny', label: 'Blocked subdir' },
       ] },
+      geminiPool: {
+        count: 2,
+        available: 1,
+        baseUrl: '',
+        keys: [
+          { id: 'gp1', preview: 'AIza...9xQp', available: true, availableInSec: 0, backoffSec: 0, success: 12, fail: 0, lastError: null },
+          { id: 'gp2', preview: 'AIza...4mRt', available: false, availableInSec: 18, backoffSec: 10, success: 4, fail: 1, lastError: '429 RESOURCE_EXHAUSTED' },
+        ],
+      },
       shortcuts: { talk: { value: 'control+option', pairs: [['control+option', 'Control+Option'], ['option+command', 'Option+Command'], ['control+command', 'Control+Command'], ['control+shift', 'Control+Shift'], ['option+shift', 'Option+Shift']] }, keys: [{ id: 'summon', words: 'Control+Option+S' }, { id: 'snap', words: 'Control+Option+A' }, { id: 'list', words: 'Control+Option+L' }] }, writeKeys: { value: 'option+command', pairs: [['option+command', 'Option+Command'], ['control+command', 'Control+Command'], ['control+shift', 'Control+Shift'], ['option+shift', 'Option+Shift']] },
       sound: true, notch: q.has('notch') || q.has('capsule') ? 'drop' : null, notchReal: q.has('notch'), actions: false, skipAllow: false, login: { on: true },
       update: { available: new URLSearchParams(location.search).has('update') && new URLSearchParams(location.search).get('update') !== 'failed' ? '0.9.1' : null, installing: false, checking: false, result: null },
@@ -1547,6 +1642,29 @@
           fa.rules = fa.rules.map((r) => (r.id === sbm.id ? { ...r, access: sbm.access } : r));
         } else if (sbm.op === 'remove') {
           fa.rules = fa.rules.filter((r) => r.id !== sbm.id);
+        }
+        setTimeout(() => window.__panel({ kind: 'state', state: s }), 80);
+      }
+      if (sbm?.type === 'geminipool') {
+        const pool = s.geminiPool;
+        const syncPool = () => { pool.count = pool.keys.length; pool.available = pool.keys.filter((k) => k.available).length; };
+        if (sbm.op === 'add') {
+          const raw = String(sbm.key || '').trim();
+          if (!raw || raw.length < 8) { setTimeout(() => window.__panel({ kind: 'geminipool_error', error: 'Enter a valid Gemini API key.' }), 60); return null; }
+          const previewKey = `${raw.slice(0, 4)}...${raw.slice(-4)}`;
+          pool.keys = [...pool.keys, { id: `gp${Date.now()}`, preview: previewKey, available: true, availableInSec: 0, backoffSec: 0, success: 0, fail: 0, lastError: null }];
+          syncPool();
+        } else if (sbm.op === 'remove') {
+          pool.keys = pool.keys.filter((k) => k.id !== sbm.id);
+          syncPool();
+        } else if (sbm.op === 'baseurl') {
+          const u = String(sbm.url ?? '').trim();
+          if (u) {
+            let ok = false;
+            try { ok = /^https?:$/.test(new URL(u).protocol); } catch {}
+            if (!ok) { setTimeout(() => window.__panel({ kind: 'geminipool_error', error: 'Base URL must start with http:// or https://.' }), 60); return null; }
+          }
+          pool.baseUrl = u;
         }
         setTimeout(() => window.__panel({ kind: 'state', state: s }), 80);
       }

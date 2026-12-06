@@ -129,16 +129,32 @@ assert.equal('annotations' in speechRequest('Hi.').input[0].content[0], false);
   assert.match(got.errors[0].message, /No matching speaker voice/);
   assert.equal(got.errors[0].status, 400); assert.equal(got.errors[0].heard, false); assert.equal(got.ended, 0);
 }
-{ // Too many requests.
-  const { v, got } = run({}, () => ({ ok: false, status: 429, text: async () => '{}' }));
+// Too many requests.
+{
+  const hdrs = new Headers({ 'retry-after': '12' });
+  const { v, got } = run({}, () => ({ ok: false, status: 429, headers: hdrs, text: async () => '{}' }));
   v.say('Hi.'); await tick();
-  assert.match(got.errors[0].message, /rate limiting/); assert.equal(got.errors[0].status, 429);
+  assert.match(got.errors[0].message, /rate limiting/);
+  assert.equal(got.errors[0].status, 429);
+  assert.equal(got.errors[0].headers.get('retry-after'), '12');
 }
-{ // An error in the middle of the stream, after some audio: heard says so.
+{ // Custom baseUrl: whitespace and trailing slashes are normalized for both GeminiVoice and geminiAccount.
+  const { v, calls, got } = run({ baseUrl: '  http://127.0.0.1:8000///  ' });
+  v.say('Hello.'); v.end(); await tick();
+  assert.equal(calls[0].url, 'http://127.0.0.1:8000/interactions');
+  calls[0].body.push(audio([1, 2]) + DONE); calls[0].body.close(); await tick();
+  assert.equal(got.ended, 1);
+
+  let seenUrl = null;
+  const fetchImpl = async (url) => { seenUrl = url; return { status: 200, ok: true }; };
+  assert.deepEqual(await geminiAccount('k', { fetchImpl, baseUrl: 'http://127.0.0.1:8000/' }), { ok: true, credit: null });
+  assert.equal(seenUrl, 'http://127.0.0.1:8000/models?pageSize=1');
+}
+{ // An error in the middle of the stream, after some audio: heard says so, and status/code from SSE is attached.
   const { v, got, calls } = run();
   v.say('Hi.'); await tick();
-  calls[0].body.push(audio([1, 2]) + 'event: error\ndata: {"error":{"message":"overloaded"},"event_type":"error"}\n\n'); await tick();
-  assert.match(got.errors[0].message, /overloaded/); assert.equal(got.errors[0].heard, true);
+  calls[0].body.push(audio([1, 2]) + 'event: error\ndata: {"error":{"message":"overloaded","code":503},"event_type":"error"}\n\n'); await tick();
+  assert.match(got.errors[0].message, /overloaded/); assert.equal(got.errors[0].heard, true); assert.equal(got.errors[0].status, 503);
 }
 { // A reply that ends without any audio is a failure, not a silent success.
   const { v, got, calls } = run();

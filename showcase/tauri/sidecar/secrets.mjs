@@ -6,6 +6,7 @@
 // The secret travels on stdin/stdout, never in a command line. There's no plain-text fallback: if the safe
 // store fails, the key isn't saved. JARVIS_DATA_DIR test runs without the helper use a file in that folder.
 import { spawn } from 'node:child_process';
+import { randomBytes } from 'node:crypto';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 
@@ -66,18 +67,24 @@ export function createSecrets({ platform = process.platform, hands = '', dataDir
 
   // Encrypted blobs (Windows) or, in test runs only, plain values: one JSON file, owner-only.
   const fileStore = (file, seal, unseal, kind) => {
+    let chain = Promise.resolve();
+    const serial = (fn) => {
+      const next = chain.then(fn, fn);
+      chain = next.catch(() => {});
+      return next;
+    };
     const read = async () => { try { return JSON.parse(await fs.readFile(file, 'utf8')); } catch { return {}; } };
     const write = async (all) => {
       await fs.mkdir(path.dirname(file), { recursive: true, mode: 0o700 });
-      const tmp = `${file}.${process.pid}.tmp`;
+      const tmp = `${file}.${process.pid}.${randomBytes(4).toString('hex')}.tmp`;
       await fs.writeFile(tmp, JSON.stringify(all, null, 2), { mode: 0o600 });
       await fs.rename(tmp, file);
     };
     return {
       kind,
-      async get(name) { check(name); const v = (await read())[name]; return v == null ? null : unseal(v); },
-      async set(name, value) { check(name); const all = await read(); all[name] = await seal(value); await write(all); },
-      async delete(name) { check(name); const all = await read(); if (name in all) { delete all[name]; await write(all); } },
+      async get(name) { check(name); await chain; const v = (await read())[name]; return v == null ? null : unseal(v); },
+      set(name, value) { check(name); return serial(async () => { const all = await read(); all[name] = await seal(value); await write(all); }); },
+      delete(name) { check(name); return serial(async () => { const all = await read(); if (name in all) { delete all[name]; await write(all); } }); },
     };
   };
 
